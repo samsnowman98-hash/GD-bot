@@ -41,6 +41,7 @@ struct State {
     Mode mode = Mode::Off;
     uint32_t step = 0, tps = 240, measured = 0, ticks = 0;
     double remainder = 0;
+    float recordSpeed = 1.f;
     std::vector<Input> macro;
     size_t idx = 0;
     uint8_t finger = 0, gameHeld = 0;
@@ -351,6 +352,9 @@ void enter(GJGameLevel *l) {
     }
     load("default");
 }
+bool isActiveLayer(GJBaseGameLayer const *layer, PlayLayer const *active = PlayLayer::get()) {
+    return active && layer == static_cast<GJBaseGameLayer const *>(active);
+}
 void later(std::function<void()> fn) {
     Loader::get()->queueInMainThread([fn = std::move(fn)] { fn(); });
 }
@@ -359,15 +363,17 @@ void alert(std::string const &msg) { FLAlertLayer::create("GD Bot", msg, "OK")->
 class $modify(BotBaseLayer, GJBaseGameLayer) {
     void update(float dt) {
         auto &s = bot::s;
-        if (this == PlayLayer::get() && s.mode == bot::Mode::Record && s.frozen &&
-            bot::Clock::now() < s.until)
-            return;
+        if (bot::isActiveLayer(this) && s.mode == bot::Mode::Record) {
+            if (s.frozen && bot::Clock::now() < s.until)
+                return;
+            dt *= s.recordSpeed;
+        }
         GJBaseGameLayer::update(dt);
     }
     double getModifiedDelta(float dt) {
         auto d = GJBaseGameLayer::getModifiedDelta(dt);
         auto &s = bot::s;
-        if (this != PlayLayer::get() || s.mode == bot::Mode::Off || !(d > 0.) || !std::isfinite(d))
+        if (!bot::isActiveLayer(this) || s.mode == bot::Mode::Off || !(d > 0.) || !std::isfinite(d))
             return d;
         double total = d + s.remainder, ticks = std::floor(total * s.tps);
         if (ticks < 1 || ticks > 64) {
@@ -381,7 +387,7 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool half, bool last) {
         auto &s = bot::s;
         auto pl = PlayLayer::get();
-        bool running = pl && pl == this && !pl->m_isPaused;
+        bool running = bot::isActiveLayer(this, pl) && !pl->m_isPaused;
         if (running && s.mode == bot::Mode::Record && s.frozen && bot::Clock::now() >= s.until) {
             bot::finishGrace();
             bot::apply(this, s.finger, true);
@@ -397,7 +403,7 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         auto &s = bot::s;
         auto b = bot::bit(p1, button);
-        if (this == PlayLayer::get() && b && !s.injecting) {
+        if (bot::isActiveLayer(this) && b && !s.injecting) {
             if (!s.resetDepth) {
                 s.finger = bot::change(s.finger, b, down);
                 if (s.mode == bot::Mode::Play && (s.idx < s.macro.size() || s.sync || s.handoff))
@@ -647,7 +653,7 @@ class Macros : public geode::Popup {
                 commit();
         });
     }
-    bool init() {
+    bool init() override {
         auto win = CCDirector::get()->getWinSize();
         float w = std::min(400.f, win.width - 12), h = std::min(275.f, win.height - 8);
         if (!Popup::init(w, h))
@@ -728,8 +734,10 @@ class $modify(BotPauseLayer, PauseLayer) {
         s.handoff = false;
         s.checkpoints.clear();
         s.remainder = 0;
-        if (next == bot::Mode::Record)
+        if (next == bot::Mode::Record) {
+            s.recordSpeed = std::clamp(Mod::get()->getSettingValue<float>("record-speed"), .01f, 1.f);
             s.macro.clear();
+        }
         if (next != bot::Mode::Off) {
             bot::seek(0);
             bot::restart(this);
