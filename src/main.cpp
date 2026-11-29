@@ -1,4 +1,4 @@
-// FermBot v1.1.0 — real physics TPS + macro engine
+// FermBot v1.1.1 — real physics TPS + macro engine
 //
 // Key design notes:
 //  * GD 2.2 computes its own step count from the frame delta
@@ -105,6 +105,17 @@ struct State {
 
     uint32_t live = 0;   // inputs captured this attempt
 
+    // the player is dead and the game is playing the death animation: the bot
+    // must not advance game time or inject anything until the level restarts
+    bool dead = false;
+    // set by loadFromCheckpoint while a resetLevel() is in progress
+    bool resumedFromCp = false;
+    // inside PlayLayer::resetLevel(): checkpoint steps must not be clamped
+    bool resetting = false;
+    // a restart happened in record mode: the old attempt is cut on the first
+    // new input instead of right away, so a checkpoint resume can still win
+    bool recFresh = false;
+
     // statics used by the writer
     bool savePending = false;
 };
@@ -178,6 +189,14 @@ inline void releaseAll(GJBaseGameLayer* gl) {
 inline void recordInput(uint8_t mask) {
     auto& s = st();
     uint32_t step = nowStep();
+
+    if (s.recFresh) {
+        // first input of a fresh attempt: everything from here on belongs to
+        // the previous (failed) run and has to go
+        s.recFresh = false;
+        truncateFrom(step);
+    }
+
     if (!s.list.empty() && s.list.back().step == step) {
         s.list.back().mask = mask;
         return;
@@ -387,6 +406,12 @@ inline void sample(double realDt) {
 
 inline void enterLevel(std::string const& level) {
     auto& s = st();
+
+    // re-entering the same level keeps the armed mode: record / play must
+    // survive leaving to the menu and coming back
+    bool same = !level.empty() && s.level == level;
+    Mode keep = same ? s.mode : Mode::Off;
+
     s.on = true;
     s.level = level;
     s.time = 0.0;
@@ -396,15 +421,32 @@ inline void enterLevel(std::string const& level) {
     s.tpsTimer = 0.0;
     s.accum = 0.0;
     s.cps.clear();
-    s.list.clear();
     s.idx = 0;
     s.live = 0;
     s.done = false;
-    s.sync = 0;
     s.reload = false;
+    s.dead = false;
+    s.resumedFromCp = false;
+    s.resetting = false;
+    s.recFresh = false;
+    s.finger = 0;
+    s.held = 0;
+    s.injecting = false;
     s.tps = Mod::get()->getSavedValue<uint32_t>("tps", 240);
     s.slot = Mod::get()->getSavedValue<std::string>("slot", "default");
     s.speed = Mod::get()->getSettingValue<float>("record-speed");
+
+    s.list.clear();
+    if (keep == Mode::Play) {
+        Macro m;
+        if (loadSlot(s.slot, m)) s.list = m.inputs;
+        s.sync = 1;
+        s.reload = true;
+    }
+    else {
+        s.sync = 2;
+    }
+    s.mode = keep;
 }
 
 inline void stop(GJBaseGameLayer* gl) {
@@ -415,6 +457,18 @@ inline void stop(GJBaseGameLayer* gl) {
     s.idx = s.list.size();
     s.sync = 2;
     s.accum = 0.0;
+    s.done = false;
+}
+
+// called on death only: the mode survives, so the level restart resumes the
+// same recording / replay instead of dropping back to idle
+inline void onDeath(GJBaseGameLayer* gl) {
+    auto& s = st();
+    if (gl) releaseAll(gl);
+    s.dead = true;
+    s.finger = 0;
+    s.accum = 0.0;
+    if (s.mode == Mode::Record && !s.list.empty()) saveCurrent();
 }
 
 } // namespace bot
@@ -531,7 +585,7 @@ public:
         // header -------------------------------------------------------------
         auto title = ui::label(this, "FermBot", 14.f * m_k, { pad, y }, "bigFont.fnt", { 0.f, 0.5f });
         float tx = pad + title->getContentSize().width + 6.f * m_k;
-        auto ver = ui::label(this, "v1.1.0", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
+        auto ver = ui::label(this, "v1.1.1", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
         ver->setOpacity(120);
 
         m_dot = ui::label(this, "", 10.f * m_k, { w - pad, y }, "chatFont.fnt", { 1.f, 0.5f });
@@ -569,6 +623,8 @@ public:
                         s.idx = 0;
                         s.time = 0.0;
                         s.step = 0;
+                        s.dead = false;
+                        s.recFresh = false;
                         s.sync = 2;          // keep whatever the player is holding
                     }
                     else if (mode == bot::Mode::Play) {
@@ -578,6 +634,8 @@ public:
                         }
                         s.idx = 0;
                         s.done = false;
+                        s.dead = false;
+                        s.recFresh = false;
                         s.reload = true;
                         s.sync = 1;          // start from the exact state the macro expects
                     }
@@ -691,6 +749,8 @@ public:
             info += buf;
         }
         if (s.mode == bot::Mode::Play) info += "  |  " + std::to_string(s.idx) + "/" + std::to_string(s.list.size());
+        if (s.mode == bot::Mode::Play && s.done) info += "  |  done";
+        if (s.dead) info += "  |  restarting";
         if (bot::Writer::get().busy()) info += "  |  saving";
         m_info->setString(info.c_str());
         ui::fitWidth(m_info, this->getContentSize().width - 22.f * m_k);
@@ -972,7 +1032,6 @@ class $modify(BotPlayLayer, PlayLayer) {
             else if (!level->m_levelName.empty()) id = std::string(level->m_levelName);
         }
         bot::enterLevel(id);
-        bot::st().mode = bot::Mode::Off;
         return true;
     }
 
@@ -980,29 +1039,46 @@ class $modify(BotPlayLayer, PlayLayer) {
         auto& s = bot::st();
         s.time = 0.0;
         s.step = 0;
+        s.stepAt = 0;
         s.accum = 0.0;
-        s.cps.clear();
+        s.tpsTimer = 0.0;
+        s.measured = 0;
         s.done = false;
+        s.dead = false;
+        s.finger = 0;
+        s.held = 0;
+        s.resumedFromCp = false;
+        s.reload = true;
+
+        s.resetting = true;
+        PlayLayer::resetLevel();
+        s.resetting = false;
 
         if (s.mode == bot::Mode::Record) {
-            s.list.clear();
+            // the mode stays armed: the next input starts a new take, and the
+            // old data past that point is dropped as soon as it lands
+            s.recFresh = true;
             s.live = 0;
-            s.idx = 0;
+            s.idx = s.list.size();
+            s.sync = 2;
         }
         else if (s.mode == bot::Mode::Play) {
-            s.idx = 0;
+            if (!s.resumedFromCp) s.idx = 0;
+            s.done = false;
+            s.sync = 1;
+        }
+        else {
+            s.sync = 2;
         }
 
-        s.reload = true;
-        s.sync = (s.mode == bot::Mode::Play) ? 1 : 2;
-        PlayLayer::resetLevel();
+        s.resumedFromCp = false;
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         auto mode = bot::st().mode;
         PlayLayer::destroyPlayer(player, object);
         if (mode == bot::Mode::Record || mode == bot::Mode::Play) {
-            bot::stop(this);
+            bot::onDeath(this);
         }
     }
 
@@ -1016,7 +1092,11 @@ class $modify(BotPlayLayer, PlayLayer) {
         if (cp && s.on && s.mode != bot::Mode::Off) {
             auto it = s.cps.find((intptr_t)cp);
             uint32_t at = it != s.cps.end() ? it->second : 0;
-            if (at > s.step) at = s.step;
+            if (!s.resetting && at > s.step) at = s.step;
+
+            s.resumedFromCp = true;
+            s.dead = false;
+            s.recFresh = false;
 
             if (s.mode == bot::Mode::Record) {
                 bot::truncateFrom(at);      // the failed part after the checkpoint is discarded
@@ -1041,7 +1121,7 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
     void update(float dt) {
         auto& s = bot::st();
         auto pl = PlayLayer::get();
-        bool live = s.on && s.mode != bot::Mode::Off && pl &&
+        bool live = s.on && s.mode != bot::Mode::Off && !s.dead && pl &&
                     this == static_cast<GJBaseGameLayer*>(pl) && !pl->m_isPaused;
 
         if (!live || dt <= 0.f) {
@@ -1079,7 +1159,8 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto& s = bot::st();
         auto pl = PlayLayer::get();
-        bool live = s.on && s.mode != bot::Mode::Off && pl && this == static_cast<GJBaseGameLayer*>(pl);
+        bool live = s.on && s.mode != bot::Mode::Off && !s.dead && pl &&
+                    this == static_cast<GJBaseGameLayer*>(pl);
 
         if (live) {
             s.time += (double)dt;
@@ -1104,11 +1185,11 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
                     bot::applyMask(this, s.list[s.idx++].mask);
                 }
                 if (s.idx >= s.list.size() && !s.done) {
-                    // macro finished: hand control back to the player cleanly
+                    // macro finished: hand control back to the player, but stay
+                    // armed so a restart replays it from the top
                     s.done = true;
                     bot::applyMask(this, s.finger);
                     s.sync = 0;
-                    s.mode = bot::Mode::Off;
                 }
             }
         }
@@ -1125,10 +1206,12 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
             else s.finger &= (uint8_t)~bit;
 
             if (s.mode == bot::Mode::Record) {
-                uint8_t cur = s.list.empty() ? 0 : s.list.back().mask;
-                if (cur != s.finger) bot::recordInput(s.finger);
+                if (!s.dead) {
+                    uint8_t cur = s.list.empty() ? 0 : s.list.back().mask;
+                    if (cur != s.finger) bot::recordInput(s.finger);
+                }
             }
-            else if (s.mode == bot::Mode::Play) {
+            else if (s.mode == bot::Mode::Play && !s.done) {
                 return;   // physical input must not reach the game while replaying
             }
         }
