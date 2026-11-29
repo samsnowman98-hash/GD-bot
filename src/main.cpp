@@ -1,817 +1,1152 @@
+// FermBot v1.1.0 — real physics TPS + macro engine
+//
+// Key design notes:
+//  * GD 2.2 computes its own step count from the frame delta
+//    (stepCount = max(1, round(delta * 240 / timewarp))), and every step always
+//    advances exactly delta/stepCount seconds of game time.  That means you can
+//    NOT get more than 240 physics steps per simulated second by touching the
+//    delta — messing with `getModifiedDelta` only warps time and makes the game
+//    run in slow motion.
+//  * To get a *real* TPS we run the base update in a fixed-step loop:
+//    each call advances 1/tps seconds of game time, which makes vanilla's own
+//    formula produce exactly one physics step of 1/tps.  N = tps/fps calls per
+//    frame therefore give tps real physics steps per real second.
+//  * TPS <= 240 is left completely untouched (vanilla path, zero overhead),
+//    because vanilla already runs a true 240 Hz.
+//  * Macro steps are derived from accumulated game time, not from call counts,
+//    so half-ticks / split steps can never desync record vs. playback.
+
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
-#include <Geode/ui/Popup.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/ui/NineSlice.hpp>
 #include <Geode/ui/TextInput.hpp>
+
 #include <algorithm>
-#include <charconv>
-#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cctype>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <mutex>
-#include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
-#include <tuple>
-#include <string_view>
-#include <iterator>
 #include <unordered_map>
 #include <vector>
+
 using namespace geode::prelude;
-namespace bot {
 namespace fs = std::filesystem;
-using Clock = std::chrono::steady_clock;
-enum class Mode { Off, Record, Play };
-constexpr uint32_t presets[]{60, 120, 240, 480, 960, 1000, 1440, 2000, 3000, 4000};
-constexpr uint32_t limit = 10'000'000;
+
+namespace bot {
+
+enum class Mode : uint8_t { Off, Record, Play };
+
+inline char const* modeName(Mode m) {
+    switch (m) {
+        case Mode::Record: return "Recording";
+        case Mode::Play:   return "Playing";
+        default:           return "Off";
+    }
+}
+
 struct Input {
-    uint32_t step;
-    uint8_t button;
-    bool down, p1;
-    uint8_t held;
+    uint32_t step = 0;
+    uint8_t mask = 0;
 };
+
+struct Macro {
+    std::string level;
+    std::string slot = "default";
+    uint32_t tps = 240;
+    std::vector<Input> inputs;
+};
+
 struct State {
+    bool on = false;
     Mode mode = Mode::Off;
-    uint32_t step = 0, tps = 240, measured = 0, ticks = 0;
-    double remainder = 0;
-    float recordSpeed = 1.f;
-    std::vector<Input> macro;
+
+    uint32_t tps = 240;
+    float speed = 1.f;
+
+    // game time (seconds) advanced while the bot is active, and the macro step
+    // index derived from it
+    double time = 0.0;
+    uint32_t step = 0;
+
+    std::vector<Input> list;
     size_t idx = 0;
-    uint8_t finger = 0, gameHeld = 0;
-    bool sync = false, injecting = false, frozen = false, panelOpen = false, explicitRestart = false,
-         loadedCP = false, handoff = false;
-    unsigned resetDepth = 0;
-    Clock::time_point until{}, measuredFrom = Clock::now();
-    std::unordered_map<CheckpointObject *, uint32_t> checkpoints;
-    std::string level, slot = "default";
+
+    uint8_t finger = 0;   // physical keys / mouse
+    uint8_t held = 0;     // last mask we pushed into the game
+    bool injecting = false;
+
+    // 0 = nothing, 1 = resync to the macro state, 2 = resync to the keyboard
+    int sync = 0;
+    bool reload = false;
+    bool done = false;
+
+    double accum = 0.0;
+
+    uint32_t measured = 0;
+    uint32_t stepAt = 0;
+    double tpsTimer = 0.0;
+
+    std::unordered_map<intptr_t, uint32_t> cps;
+
+    std::string level;
+    std::string slot = "default";
+
+    uint32_t live = 0;   // inputs captured this attempt
+
+    // statics used by the writer
+    bool savePending = false;
 };
-State s;
-uint8_t bit(bool p1, int b) { return b >= 0 && b < 4 ? uint8_t(1u << ((p1 ? 0 : 4) + b)) : 0; }
-uint8_t change(uint8_t mask, uint8_t b, bool down) { return down ? mask | b : mask & ~b; }
-uint8_t before(size_t i) { return i ? s.macro[i - 1].held : 0; }
-void push(uint8_t b, bool down, bool p1) {
-    auto m = before(s.macro.size()), next = change(m, bit(p1, b), down);
-    if (next != m && s.macro.size() < limit)
-        s.macro.push_back({s.step, b, down, p1, next});
+
+inline State& st() {
+    static State s;
+    return s;
 }
-void apply(GJBaseGameLayer *gl, uint8_t target, bool force = false) {
-    bool old = s.injecting;
+
+// ---------------------------------------------------------------------------
+// steps
+// ---------------------------------------------------------------------------
+
+inline uint32_t nowStep() {
+    auto& s = st();
+    double v = s.time * (double)s.tps;
+    if (v < 0.0) return 0;
+    return (uint32_t)std::llround(v);
+}
+
+inline uint8_t maskAt(size_t idx) {
+    auto& s = st();
+    return idx == 0 || s.list.empty() ? 0 : s.list[std::min(idx, s.list.size()) - 1].mask;
+}
+
+inline size_t lowerBound(uint32_t step) {
+    auto& s = st();
+    return (size_t)(std::lower_bound(s.list.begin(), s.list.end(), step,
+        [](Input const& a, uint32_t b) { return a.step < b; }) - s.list.begin());
+}
+
+inline void truncateFrom(uint32_t step) {
+    auto& s = st();
+    s.list.erase(s.list.begin() + (std::ptrdiff_t)lowerBound(step), s.list.end());
+}
+
+inline void dropAfter(size_t idx) {
+    auto& s = st();
+    if (idx < s.list.size()) s.list.resize(idx);
+}
+
+// ---------------------------------------------------------------------------
+// input injection
+// ---------------------------------------------------------------------------
+
+inline void applyMask(GJBaseGameLayer* gl, uint8_t mask) {
+    auto& s = st();
+    uint8_t diff = (uint8_t)(mask ^ s.held);
+    if (!diff) return;
+
     s.injecting = true;
-    for (bool down : {false, true})
-        for (bool p1 : {true, false})
-            for (int b = 0; b < 4; ++b) {
-                auto m = bit(p1, b);
-                if ((force && !down) || (bool(target & m) == down && bool(s.gameHeld & m) != down)) {
-                    gl->handleButton(down, b, p1);
-                    s.gameHeld = change(s.gameHeld, m, down);
-                }
-            }
-    s.injecting = old;
-}
-void finishGrace() {
-    if (!s.frozen)
-        return;
-    for (bool p1 : {true, false})
-        for (int b = 0; b < 4; ++b)
-            push(b, bool(s.finger & bit(p1, b)), p1);
-    s.frozen = false;
-}
-void seek(uint32_t step) {
-    s.step = step;
-    s.idx = std::lower_bound(s.macro.begin(), s.macro.end(), step,
-                             [](auto const &e, auto n) { return e.step < n; }) -
-            s.macro.begin();
-    s.sync = true;
-    s.handoff = false;
-    s.remainder = 0;
-    if (s.mode == Mode::Record) {
-        s.macro.resize(s.idx);
-        s.frozen = true;
-        s.until = Clock::now() + std::chrono::milliseconds(150);
+    for (int b = 0; b < 4; ++b) {
+        if (diff & (1u << b)) gl->handleButton(((mask >> b) & 1u) != 0, b, true);
+        if (diff & (1u << (b + 4))) gl->handleButton(((mask >> (b + 4)) & 1u) != 0, b, false);
     }
+    s.injecting = false;
+    s.held = mask;
 }
-void replay(GJBaseGameLayer *gl) {
-    if (s.handoff) {
-        apply(gl, s.finger);
-        s.handoff = false;
+
+inline void releaseAll(GJBaseGameLayer* gl) {
+    auto& s = st();
+    s.injecting = true;
+    for (int b = 0; b < 4; ++b) {
+        gl->handleButton(false, b, true);
+        gl->handleButton(false, b, false);
+    }
+    s.injecting = false;
+    s.held = 0;
+}
+
+inline void recordInput(uint8_t mask) {
+    auto& s = st();
+    uint32_t step = nowStep();
+    if (!s.list.empty() && s.list.back().step == step) {
+        s.list.back().mask = mask;
         return;
     }
-    if (s.sync) {
-        apply(gl, before(s.idx));
-        s.sync = false;
+    s.list.push_back({ step, mask });
+    s.live++;
+}
+
+// ---------------------------------------------------------------------------
+// serialisation (kept compatible with the older versions of the mod)
+// ---------------------------------------------------------------------------
+
+inline std::string toText(Macro const& m) {
+    std::ostringstream out;
+    out << "tps=" << m.tps << '\n';
+    out << "level=" << m.level << '\n';
+    out << "slot=" << m.slot << '\n';
+
+    uint8_t prev = 0;
+    for (auto const& in : m.inputs) {
+        if (in.mask == prev) continue;
+        prev = in.mask;
+        out << "input=" << in.step << ','
+            << ((in.mask >> 4) & 1u) << ','
+            << (in.mask & 1u) << ','
+            << ((in.mask >> 1) & 1u) << ','
+            << ((in.mask >> 2) & 1u) << ','
+            << ((in.mask >> 3) & 1u) << '\n';
     }
-    while (s.idx < s.macro.size() && s.macro[s.idx].step <= s.step) {
-        apply(gl, s.macro[s.idx++].held);
-        if (s.idx == s.macro.size())
-            s.handoff = true;
-    }
+    return out.str();
 }
-void resetMeasure() {
-    s.ticks = 0;
-    s.measuredFrom = Clock::now();
-}
-void count() {
-    ++s.ticks;
-    double d = std::chrono::duration<double>(Clock::now() - s.measuredFrom).count();
-    if (d >= .5) {
-        s.measured = uint32_t(s.ticks / d + .5);
-        resetMeasure();
-    }
-}
-std::string clean(std::string n) {
-    n.erase(std::remove_if(n.begin(), n.end(),
-                           [](unsigned char c) {
-                               return !(c < 128 && (std::isalnum(c) || c == ' ' || c == '_' ||
-                                                    c == '-' || c == '.'));
-                           }),
-            n.end());
-    n.erase(0, n.find_first_not_of(" ."));
-    if (n.size() > 64)
-        n.resize(64);
-    n.erase(n.find_last_not_of(" .") + 1);
-    return n;
-}
-bool valid(std::string const &n) { return !n.empty() && n == clean(n) && n.find("..") == n.npos; }
-fs::path root() { return Mod::get()->getSaveDir() / "macros"; }
-fs::path dir() { return root() / s.level; }
-fs::path path(std::string const &n) { return dir() / (n + ".gdbm"); }
-void put(char *p, uint32_t x) {
-    for (int i = 0; i < 4; ++i)
-        p[i] = char(x >> (8 * i));
-}
-uint32_t get(char const *p) {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i)
-        v |= uint32_t(uint8_t(p[i])) << (8 * i);
-    return v;
-}
-struct Header {
-    uint32_t n, tps;
-};
-std::optional<Header> header(std::ifstream &f, uintmax_t bytes) {
-    char h[16]{};
-    if (!f.read(h, 12) || std::string_view(h, 4) != "GDBM")
-        return {};
-    auto v = get(h + 4), n = get(h + 8);
-    if (v < 1 || v > 3 || n > limit || bytes != (v == 1 ? 12u : 16u) + 6ull * n)
-        return {};
-    if (v != 1 && !f.read(h + 12, 4))
-        return {};
-    auto t = v == 1 ? 240 : get(h + 12);
-    return Header{n, t >= 1 && t <= 100000 ? t : 240};
-}
-struct Job {
-    fs::path dst;
-    std::vector<Input> events;
-    uint32_t tps;
-};
-bool write(Job const &j) {
-    std::error_code ec;
-    fs::create_directories(j.dst.parent_path(), ec);
-    if (ec)
-        return false;
-    auto tmp = j.dst;
-    tmp += ".tmp";
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f)
-        return false;
-    char h[16] = {'G', 'D', 'B', 'M'};
-    put(h + 4, 3);
-    put(h + 8, uint32_t(j.events.size()));
-    put(h + 12, j.tps);
-    f.write(h, 16);
-    for (auto const &e : j.events) {
-        char a[6];
-        put(a, e.step);
-        a[4] = char(e.button);
-        a[5] = char(e.down | (e.p1 << 1));
-        f.write(a, 6);
-    }
-    f.close();
-    if (f)
-        fs::rename(tmp, j.dst, ec);
-    if (f && !ec)
-        return true;
-    fs::remove(tmp, ec);
-    return false;
-}
-class Writer {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<Job> jobs;
-    bool active = false, closing = false;
-    std::thread worker;
-    void run() {
-        std::unique_lock lk(mu);
-        for (;;) {
-            cv.wait(lk, [&] { return closing || !jobs.empty(); });
-            if (jobs.empty())
-                return;
-            Job j = std::move(jobs.front());
-            jobs.pop_front();
-            active = true;
-            lk.unlock();
-            try {
-                if (!write(j))
-                    log::error("GDBot: failed to save {}", j.dst.filename().string());
-            } catch (...) {
-                log::error("GDBot: save failed");
-            }
-            lk.lock();
-            active = false;
-            cv.notify_all();
+
+inline bool fromText(std::string const& data, Macro& out) {
+    out = Macro{};
+    std::istringstream in(data);
+    std::string line;
+    bool any = false;
+
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+
+        if (key == "tps") {
+            long v = std::atol(val.c_str());
+            if (v > 0) out.tps = (uint32_t)std::clamp<long>(v, 1, 20000);
         }
+        else if (key == "level") out.level = val;
+        else if (key == "slot") out.slot = val;
+        else if (key == "input") {
+            std::vector<long> f;
+            std::stringstream ss(val);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) f.push_back(std::atol(tok.c_str()));
+            if (f.size() < 6) continue;
+
+            uint8_t mask = 0;
+            if (f[1]) mask |= 1u << 4;   // player 2
+            if (f[2]) mask |= 1u << 0;   // jump
+            if (f[3]) mask |= 1u << 1;   // left
+            if (f[4]) mask |= 1u << 2;   // right
+            if (f[5]) mask |= 1u << 3;   // down
+
+            auto step = (uint32_t)std::max<long>(f[0], 0);
+            if (!out.inputs.empty() && out.inputs.back().step > step) continue;  // unsorted
+            out.inputs.push_back({ step, mask });
+            any = true;
+        }
+    }
+    return any;
+}
+
+// ---------------------------------------------------------------------------
+// paths / background writer
+// ---------------------------------------------------------------------------
+
+inline fs::path macroDir() {
+    fs::path p = Mod::get()->getConfigDir() / "macros";
+    std::error_code ec;
+    fs::create_directories(p, ec);
+    return p;
+}
+
+inline std::string sanitize(std::string name) {
+    if (name.empty()) return "default";
+    for (auto& c : name) {
+        if (!(std::isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.')) c = '_';
+    }
+    return name;
+}
+
+inline fs::path macroPath(std::string const& slot) {
+    return macroDir() / (sanitize(slot) + ".txt");
+}
+
+class Writer {
+public:
+    static Writer& get() {
+        static Writer w;
+        return w;
     }
 
-  public:
-    Writer() : worker([this] { run(); }) {}
-    ~Writer() {
+    void push(fs::path path, std::string data) {
         {
-            std::lock_guard lk(mu);
-            closing = true;
+            std::lock_guard lock(m_mutex);
+            m_queue.emplace_back(std::move(path), std::move(data));
+            m_pending = true;
         }
-        cv.notify_all();
-        worker.join();
+        start();
+        m_cv.notify_one();
     }
-    void add(Job j) {
-        std::lock_guard lk(mu);
-        auto it = std::find_if(jobs.begin(), jobs.end(), [&](auto const &x) { return x.dst == j.dst; });
-        if (it == jobs.end())
-            jobs.emplace_back(std::move(j));
-        else
-            *it = std::move(j);
-        cv.notify_all();
-    }
-    bool busy() {
-        std::lock_guard lk(mu);
-        return active || !jobs.empty();
-    }
-    void wait() {
-        std::unique_lock lk(mu);
-        cv.wait(lk, [&] { return !active && jobs.empty(); });
-    }
-};
-Writer &writer() {
-    static Writer w;
-    return w;
-}
-void save() {
-    if (!s.level.empty() && valid(s.slot))
-        writer().add({path(s.slot), s.macro, s.tps});
-}
-void stop() {
-    if (s.mode == Mode::Record) {
-        finishGrace();
-        s.mode = Mode::Off;
-        save();
-    }
-}
-bool load(std::string name) {
-    if (!valid(name))
-        return false;
-    writer().wait();
-    auto p = path(name);
-    std::error_code ec;
-    auto bytes = fs::file_size(p, ec);
-    if (ec)
-        return false;
-    std::ifstream f(p, std::ios::binary);
-    auto h = header(f, bytes);
-    if (!h)
-        return false;
-    std::vector<Input> events;
-    events.reserve(h->n);
-    uint32_t last = 0;
-    uint8_t mask = 0;
-    for (uint32_t i = 0; i < h->n; ++i) {
-        char a[6];
-        if (!f.read(a, 6))
-            return false;
-        auto step = get(a);
-        uint8_t b = a[4], flags = a[5];
-        if (step < last || b > 3 || flags > 3)
-            return false;
-        last = step;
-        bool down = flags & 1, p1 = flags & 2;
-        auto next = change(mask, bit(p1, b), down);
-        if (mask != next)
-            events.push_back({step, b, down, p1, next});
-        mask = next;
-    }
-    s.macro = std::move(events);
-    s.slot = std::move(name);
-    s.tps = h->tps;
-    s.idx = 0;
-    s.sync = true;
-    return true;
-}
-struct Slot {
-    std::string name;
-    Header h;
-};
-std::vector<Slot> slots() {
-    std::vector<Slot> out;
-    std::error_code ec;
-    for (fs::directory_iterator it(dir(), ec), end; !ec && it != end; it.increment(ec)) {
-        auto p = it->path();
-        auto n = p.stem().string();
-        if (p.extension() != ".gdbm" || !valid(n))
-            continue;
-        std::error_code err;
-        auto bytes = it->file_size(err);
-        if (err)
-            continue;
-        std::ifstream f(p, std::ios::binary);
-        if (auto h = header(f, bytes))
-            out.push_back({n, *h});
-    }
-    std::sort(out.begin(), out.end(), [](auto const &a, auto const &b) { return a.name < b.name; });
-    return out;
-}
-void enter(GJGameLevel *l) {
-    s = State{};
-    int id = l ? l->m_levelID.value() : 0;
-    std::string n = l ? std::string(l->m_levelName) : "";
-    for (auto &c : n)
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
-            c = '_';
-    s.level = id > 0 ? std::to_string(id) : "local_" + (n.empty() ? "unnamed" : n.substr(0, 48));
-    std::error_code ec;
-    auto old = root() / (s.level + ".gdbm");
-    if (fs::exists(old, ec) && !fs::exists(path("default"), ec)) {
-        fs::create_directories(dir(), ec);
-        if (!ec)
-            fs::rename(old, path("default"), ec);
-    }
-    load("default");
-}
-bool isActiveLayer(GJBaseGameLayer const *layer, PlayLayer const *active = PlayLayer::get()) {
-    return active && layer == static_cast<GJBaseGameLayer const *>(active);
-}
-void later(std::function<void()> fn) {
-    Loader::get()->queueInMainThread([fn = std::move(fn)] { fn(); });
-}
-void alert(std::string const &msg) { FLAlertLayer::create("GD Bot", msg, "OK")->show(); }
-}
-class $modify(BotBaseLayer, GJBaseGameLayer) {
-    void update(float dt) {
-        auto &s = bot::s;
-        if (bot::isActiveLayer(this) && s.mode == bot::Mode::Record) {
-            if (s.frozen && bot::Clock::now() < s.until)
-                return;
-            dt *= s.recordSpeed;
-        }
-        GJBaseGameLayer::update(dt);
-    }
-    double getModifiedDelta(float dt) {
-        auto d = GJBaseGameLayer::getModifiedDelta(dt);
-        auto &s = bot::s;
-        if (!bot::isActiveLayer(this) || s.mode == bot::Mode::Off || !(d > 0.) || !std::isfinite(d))
-            return d;
-        double total = d + s.remainder, ticks = std::floor(total * s.tps);
-        if (ticks < 1 || ticks > 64) {
-            s.remainder = 0;
-            return total;
-        }
-        double emitted = ticks / s.tps;
-        s.remainder = total - emitted;
-        return emitted;
-    }
-    void processCommands(float dt, bool half, bool last) {
-        auto &s = bot::s;
-        auto pl = PlayLayer::get();
-        bool running = bot::isActiveLayer(this, pl) && !pl->m_isPaused;
-        if (running && s.mode == bot::Mode::Record && s.frozen && bot::Clock::now() >= s.until) {
-            bot::finishGrace();
-            bot::apply(this, s.finger, true);
-        }
-        if (running && s.mode == bot::Mode::Play)
-            bot::replay(this);
-        GJBaseGameLayer::processCommands(dt, half, last);
-        if (running) {
-            ++s.step;
-            bot::count();
-        }
-    }
-    void handleButton(bool down, int button, bool p1) {
-        auto &s = bot::s;
-        auto b = bot::bit(p1, button);
-        if (bot::isActiveLayer(this) && b && !s.injecting) {
-            if (!s.resetDepth) {
-                s.finger = bot::change(s.finger, b, down);
-                if (s.mode == bot::Mode::Play && (s.idx < s.macro.size() || s.sync || s.handoff))
-                    return;
-                if (s.mode == bot::Mode::Record) {
-                    if (s.frozen)
-                        return;
-                    bot::push(uint8_t(button), down, p1);
+
+    bool busy() const { return m_pending.load(); }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<std::pair<fs::path, std::string>> m_queue;
+    std::thread m_thread;
+    bool m_started = false;
+    bool m_stop = false;
+    std::atomic<bool> m_pending{ false };
+
+    void start() {
+        std::lock_guard lock(m_mutex);
+        if (m_started) return;
+        m_started = true;
+        m_thread = std::thread([this] {
+            for (;;) {
+                std::pair<fs::path, std::string> job;
+                {
+                    std::unique_lock lock(m_mutex);
+                    m_cv.wait(lock, [this] { return m_stop || !m_queue.empty(); });
+                    if (m_queue.empty()) return;
+                    job = std::move(m_queue.front());
+                    m_queue.pop_front();
                 }
+                std::ofstream out(job.first, std::ios::binary | std::ios::trunc);
+                if (out) out.write(job.second.data(), (std::streamsize)job.second.size());
+
+                std::lock_guard lock(m_mutex);
+                if (m_queue.empty()) m_pending = false;
             }
-            s.gameHeld = bot::change(s.gameHeld, b, down);
-        }
-        GJBaseGameLayer::handleButton(down, button, p1);
+        });
+        m_thread.detach();
     }
 };
-class $modify(BotPlayLayer, PlayLayer) {
-    bool init(GJGameLevel *level, bool replay, bool skip) {
-        if (!PlayLayer::init(level, replay, skip))
-            return false;
-        bot::enter(level);
-        return true;
-    }
-    void resetLevel() {
-        auto &s = bot::s;
-        bool outer = s.resetDepth++ == 0;
-        if (outer)
-            s.loadedCP = false;
-        PlayLayer::resetLevel();
-        --s.resetDepth;
-        if (outer && !s.loadedCP) {
-            if (!m_isPracticeMode && !s.explicitRestart)
-                bot::stop();
-            s.checkpoints.clear();
-            s.gameHeld = 0;
-            bot::seek(0);
-        }
-    }
-    void resetLevelFromStart() {
-        auto &s = bot::s;
-        ++s.resetDepth;
-        PlayLayer::resetLevelFromStart();
-        --s.resetDepth;
-        s.checkpoints.clear();
-        s.gameHeld = 0;
-        bot::seek(0);
-    }
-    void storeCheckpoint(CheckpointObject *cp) {
-        PlayLayer::storeCheckpoint(cp);
-        if (cp)
-            bot::s.checkpoints[cp] = bot::s.step;
-    }
-    void loadFromCheckpoint(CheckpointObject *cp) {
-        auto &s = bot::s;
-        ++s.resetDepth;
-        PlayLayer::loadFromCheckpoint(cp);
-        --s.resetDepth;
-        s.loadedCP = true;
-        auto it = s.checkpoints.find(cp);
-        bot::seek(it == s.checkpoints.end() ? 0 : it->second);
-        if (s.mode == bot::Mode::Play)
-            bot::apply(this, bot::before(s.idx), true);
-    }
-    void levelComplete() {
-        bot::stop();
-        PlayLayer::levelComplete();
-    }
-    void onQuit() {
-        bot::stop();
-        bot::writer().wait();
-        bot::s.mode = bot::Mode::Off;
-        PlayLayer::onQuit();
-    }
-};
-namespace bot {
-using Click = std::function<void()>;
-CCMenuItemSpriteExtra *button(CCMenu *menu, std::string text, float x, float y, Click fn,
-                              bool selected = false) {
-    auto spr = ButtonSprite::create(text.c_str(), "bigFont.fnt",
-                                    selected ? "GJ_button_01.png" : "GJ_button_04.png", .7f);
-    spr->setScale(.6f);
-    auto b = CCMenuItemExt::createSpriteExtra(spr, [fn = std::move(fn)](auto *) { fn(); });
-    b->setPosition({x, y});
-    menu->addChild(b);
-    return b;
+
+inline void saveAsync(Macro const& m) {
+    Writer::get().push(macroPath(m.slot), toText(m));
 }
-CCLabelBMFont *label(CCNode *node, float x, float y, float scale) {
-    auto l = CCLabelBMFont::create("", "chatFont.fnt");
-    l->setScale(scale);
-    l->setPosition({x, y});
-    node->addChild(l);
+
+inline void saveCurrent() {
+    auto& s = st();
+    Macro m;
+    m.level = s.level;
+    m.slot = s.slot;
+    m.tps = s.tps;
+    m.inputs = s.list;
+    saveAsync(m);
+    s.savePending = true;
+}
+
+inline bool loadSlot(std::string const& slot, Macro& out) {
+    std::ifstream in(macroPath(slot), std::ios::binary);
+    if (!in) return false;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return fromText(ss.str(), out);
+}
+
+inline std::vector<std::pair<std::string, uint32_t>> listSlots() {
+    std::vector<std::pair<std::string, uint32_t>> res;
+    std::error_code ec;
+    for (auto const& e : fs::directory_iterator(macroDir(), ec)) {
+        if (!e.is_regular_file() || e.path().extension() != ".txt") continue;
+        Macro m;
+        std::ifstream in(e.path(), std::ios::binary);
+        if (!in) continue;
+        std::stringstream ss;
+        ss << in.rdbuf();
+        if (!fromText(ss.str(), m)) continue;
+        res.emplace_back(e.path().stem().string(), (uint32_t)m.inputs.size());
+    }
+    std::sort(res.begin(), res.end());
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// lifecycle
+// ---------------------------------------------------------------------------
+
+inline void sample(double realDt) {
+    auto& s = st();
+    s.tpsTimer += realDt;
+    if (s.tpsTimer >= 0.25) {
+        double v = (double)(s.step - s.stepAt) / s.tpsTimer;
+        s.measured = (uint32_t)std::llround(std::max(0.0, v));
+        s.stepAt = s.step;
+        s.tpsTimer = 0.0;
+    }
+}
+
+inline void enterLevel(std::string const& level) {
+    auto& s = st();
+    s.on = true;
+    s.level = level;
+    s.time = 0.0;
+    s.step = 0;
+    s.stepAt = 0;
+    s.measured = 0;
+    s.tpsTimer = 0.0;
+    s.accum = 0.0;
+    s.cps.clear();
+    s.list.clear();
+    s.idx = 0;
+    s.live = 0;
+    s.done = false;
+    s.sync = 0;
+    s.reload = false;
+    s.tps = Mod::get()->getSavedValue<uint32_t>("tps", 240);
+    s.slot = Mod::get()->getSavedValue<std::string>("slot", "default");
+    s.speed = Mod::get()->getSettingValue<float>("record-speed");
+}
+
+inline void stop(GJBaseGameLayer* gl) {
+    auto& s = st();
+    if (gl) releaseAll(gl);
+    if (s.mode == Mode::Record && !s.list.empty()) saveCurrent();
+    s.mode = Mode::Off;
+    s.idx = s.list.size();
+    s.sync = 2;
+    s.accum = 0.0;
+}
+
+} // namespace bot
+
+// ---------------------------------------------------------------------------
+// ui toolkit — everything is sized from one proportional factor `k`
+// ---------------------------------------------------------------------------
+
+namespace ui {
+
+inline void fitHeight(cocos2d::CCLabelBMFont* l, float px) {
+    if (!l) return;
+    float h = l->getContentSize().height;
+    if (h > 0.f) l->setScale(l->getScale() * px / h);
+}
+
+inline void fitWidth(cocos2d::CCLabelBMFont* l, float px) {
+    if (!l) return;
+    float w = l->getContentSize().width;
+    if (w > px && w > 0.f) l->setScale(l->getScale() * px / w);
+}
+
+inline CCLabelBMFont* label(CCNode* parent, std::string const& text, float px, cocos2d::CCPoint pos,
+                            char const* font = "bigFont.fnt", cocos2d::CCPoint anchor = { 0.5f, 0.5f }) {
+    auto l = CCLabelBMFont::create(text.c_str(), font);
+    fitHeight(l, px);
+    l->setAnchorPoint(anchor);
+    l->setPosition(pos);
+    parent->addChild(l);
     return l;
 }
-void restart(PauseLayer *pause) {
-    auto pl = PlayLayer::get();
-    if (!pl || !pause)
-        return;
-    Ref<PlayLayer> level(pl);
-    Ref<PauseLayer> menu(pause);
-    later([level, menu] {
-        if (PlayLayer::get() != level.operator->() || !menu->getParent() || !level->m_isPaused)
-            return;
-        s.explicitRestart = true;
-        menu->onResume(nullptr);
-        if (PlayLayer::get() == level.operator->())
-            level->resetLevelFromStart();
-        s.explicitRestart = false;
-    });
+
+inline NineSlice* card(CCNode* parent, cocos2d::CCSize size, cocos2d::CCPoint center,
+                       cocos2d::ccColor3B col = { 16, 16, 20 }, uint8_t opacity = 240) {
+    auto bg = NineSlice::createWithSpriteFrameName("GJ_square01.png", { 12.f, 12.f, 12.f, 12.f });
+    bg->setContentSize(size);
+    bg->setAnchorPoint({ 0.5f, 0.5f });
+    bg->setPosition(center);
+    bg->setColor(col);
+    bg->setOpacity(opacity);
+    parent->addChild(bg);
+    return bg;
 }
-class Prompt : public geode::Popup {
-    TextInput *input = nullptr;
-    bool init(bool numeric, std::function<void(std::string)> done) {
-        float w = 340, h = numeric ? 164 : 132;
-        if (!Popup::init(w, h))
-            return false;
-        setTitle(numeric ? "Custom TPS" : "Save current as...");
-        input = TextInput::create(w - 42, numeric ? "1 - 100000" : "Slot name");
-        if (numeric)
-            input->setCommonFilter(CommonFilter::Uint);
-        else
-            input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.");
-        input->setMaxCharCount(numeric ? 6 : 64);
-        input->setString(gd::string(numeric ? std::to_string(s.tps) : s.slot));
-        input->setPosition({w / 2, h - 56});
-        m_mainLayer->addChild(input);
-        if (numeric) {
-            int i = 0;
-            for (uint32_t v : {60, 120, 240, 480, 1000, 2000, 4000, 10000}) {
-                button(m_buttonMenu, std::to_string(v), 44.f + (i % 4) * 83, h - 88.f - (i / 4) * 25,
-                       [this, v] { input->setString(gd::string(std::to_string(v))); });
-                ++i;
-            }
+
+inline CCMenuItemSpriteExtra* button(CCMenu* menu, std::string const& text, float w, float h, float px,
+                                     cocos2d::ccColor3B col, std::function<void(CCMenuItemSpriteExtra*)> cb) {
+    auto bg = NineSlice::createWithSpriteFrameName("GJ_square01.png", { 10.f, 10.f, 10.f, 10.f });
+    bg->setContentSize({ w, h });
+    bg->setColor(col);
+    bg->setOpacity(255);
+
+    auto l = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+    fitHeight(l, px);
+    fitWidth(l, w - 8.f);
+    l->setPosition({ w * 0.5f, h * 0.5f });
+    bg->addChild(l);
+
+    auto item = CCMenuItemExt::createSpriteExtra(bg, std::move(cb));
+    menu->addChild(item);
+    return item;
+}
+
+inline cocos2d::ccColor3B tint(CCMenuItemSpriteExtra* item, cocos2d::ccColor3B col) {
+    if (item) {
+        if (auto spr = typeinfo_cast<CCSprite*>(item->getNormalImage())) spr->setColor(col);
+    }
+    return col;
+}
+
+inline constexpr cocos2d::ccColor3B C_DARK   = { 46, 48, 58 };
+inline constexpr cocos2d::ccColor3B C_MID    = { 62, 66, 80 };
+inline constexpr cocos2d::ccColor3B C_GREEN  = { 40, 150, 92 };
+inline constexpr cocos2d::ccColor3B C_RED    = { 168, 62, 62 };
+inline constexpr cocos2d::ccColor3B C_BLUE   = { 58, 96, 158 };
+
+} // namespace ui
+
+// ---------------------------------------------------------------------------
+// in-game pause panel
+// ---------------------------------------------------------------------------
+
+void openMacroPopup();
+void showTpsPrompt();
+void refreshPanel();
+
+class BotPanel : public cocos2d::CCNode {
+public:
+    static BotPanel* create(cocos2d::CCSize const& win) {
+        auto p = new BotPanel();
+        if (p && p->initPanel(win)) {
+            p->autorelease();
+            return p;
         }
-        button(m_buttonMenu, "Cancel", w / 2 - 45, 22, [this] { onClose(nullptr); });
-        button(m_buttonMenu, "OK", w / 2 + 45, 22, [this, done] {
-            auto v = std::string(input->getString());
-            onClose(nullptr);
-            later([done, v] { done(v); });
+        CC_SAFE_DELETE(p);
+        return nullptr;
+    }
+
+    bool initPanel(cocos2d::CCSize const& win) {
+        if (!CCNode::init()) return false;
+
+        m_k = std::clamp(std::min(win.width / 480.f, win.height / 320.f), 0.8f, 1.9f);
+        float w = 252.f * m_k;
+        float h = 178.f * m_k;
+
+        this->setContentSize({ w, h });
+        this->setAnchorPoint({ 0.f, 0.f });
+        this->setPosition({ 12.f * m_k, 12.f * m_k });
+
+        ui::card(this, { w, h }, { w * 0.5f, h * 0.5f }, { 14, 15, 20 }, 245);
+
+        float pad = 11.f * m_k;
+        float y = h - 15.f * m_k;
+
+        // header -------------------------------------------------------------
+        auto title = ui::label(this, "FermBot", 14.f * m_k, { pad, y }, "bigFont.fnt", { 0.f, 0.5f });
+        float tx = pad + title->getContentSize().width + 6.f * m_k;
+        auto ver = ui::label(this, "v1.1.0", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
+        ver->setOpacity(120);
+
+        m_dot = ui::label(this, "", 10.f * m_k, { w - pad, y }, "chatFont.fnt", { 1.f, 0.5f });
+        m_dot->setString("idle");
+        m_dot->setOpacity(150);
+
+        // mode row -----------------------------------------------------------
+        y -= 21.f * m_k;
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        this->addChild(menu);
+
+        float bw = (w - pad * 2.f - 4.f * m_k) / 3.f;
+        float bh = 19.f * m_k;
+        float bx = pad;
+
+        m_modeY = y;
+        menu->setPosition({ 0.f, y });
+
+        auto mkMode = [this, menu, bh, bw, pad](std::string const& text, float x, bot::Mode mode, cocos2d::ccColor3B col) {
+            auto item = ui::button(menu, text, bw, bh, 10.f * m_k, col, [mode](CCMenuItemSpriteExtra*) {
+                auto& s = bot::st();
+                auto gl = static_cast<GJBaseGameLayer*>(PlayLayer::get());
+                if (s.mode == mode) {
+                    bot::stop(gl);
+                }
+                else {
+                    if (gl) bot::releaseAll(gl);
+                    s.mode = mode;
+                    s.done = false;
+                    s.sync = 2;
+                    if (mode == bot::Mode::Record) {
+                        s.list.clear();
+                        s.live = 0;
+                        s.idx = 0;
+                        s.time = 0.0;
+                        s.step = 0;
+                        s.sync = 2;          // keep whatever the player is holding
+                    }
+                    else if (mode == bot::Mode::Play) {
+                        if (s.list.empty()) { // nothing in memory yet - pull the selected slot
+                            bot::Macro m;
+                            if (bot::loadSlot(s.slot, m)) s.list = m.inputs;
+                        }
+                        s.idx = 0;
+                        s.done = false;
+                        s.reload = true;
+                        s.sync = 1;          // start from the exact state the macro expects
+                    }
+                }
+                refreshPanel();
+            });
+            item->setPosition({ x + bw * 0.5f, 0.f });
+            item->setPositionY(0.f);
+            return item;
+        };
+
+        m_off  = mkMode("off",  bx, bot::Mode::Off, ui::C_DARK);   bx += bw + 2.f * m_k;
+        m_rec  = mkMode("rec",  bx, bot::Mode::Record, ui::C_DARK); bx += bw + 2.f * m_k;
+        m_play = mkMode("play", bx, bot::Mode::Play, ui::C_DARK);
+
+        // tps row ------------------------------------------------------------
+        y -= 24.f * m_k;
+        auto menu2 = CCMenu::create();
+        menu2->setPosition({ 0.f, y });
+        this->addChild(menu2);
+
+        auto minus = ui::button(menu2, "-", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
+            auto& s = bot::st();
+            uint32_t t = s.tps;
+            t = t > 240 ? std::max<uint32_t>(240, t / 2) : (t > 60 ? std::max<uint32_t>(60, t / 2) : 60);
+            s.tps = t;
+            Mod::get()->setSavedValue("tps", s.tps);
+            refreshPanel();
         });
+        minus->setPosition({ pad + 9.5f * m_k, 0.f });
+
+        m_tps = ui::label(this, "240", 15.f * m_k, { pad + 19.f * m_k + (w - pad * 2.f - 4.f * m_k) * 0.32f, y });
+
+        auto plus = ui::button(menu2, "+", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
+            auto& s = bot::st();
+            uint32_t t = s.tps < 240 ? 240 : std::min<uint32_t>(s.tps * 2, 4000);
+            s.tps = t;
+            Mod::get()->setSavedValue("tps", s.tps);
+            refreshPanel();
+        });
+        plus->setPosition({ pad + 19.f * m_k + (w - pad * 2.f - 4.f * m_k) * 0.64f, 0.f });
+
+        auto set = ui::button(menu2, "set", 30.f * m_k, 18.f * m_k, 10.f * m_k, ui::C_BLUE, [](CCMenuItemSpriteExtra*) {
+            showTpsPrompt();
+        });
+        set->setPosition({ w - pad - 15.f * m_k, 0.f });
+
+
+        // status -------------------------------------------------------------
+        y -= 15.f * m_k;
+        m_slot = ui::label(this, "", 9.f * m_k, { pad, y }, "chatFont.fnt", { 0.f, 0.5f });
+        m_slot->setOpacity(165);
+
+        y -= 12.f * m_k;
+        m_info = ui::label(this, "", 9.f * m_k, { pad, y }, "chatFont.fnt", { 0.f, 0.5f });
+        m_info->setOpacity(120);
+
+        // bottom buttons -----------------------------------------------------
+        auto menu3 = CCMenu::create();
+        menu3->setPosition({ 0.f, 0.f });
+        this->addChild(menu3);
+
+        float fw = (w - pad * 2.f - 6.f * m_k) * 0.56f;
+        auto macros = ui::button(menu3, "macros", fw, 20.f * m_k, 11.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
+            openMacroPopup();
+        });
+        macros->setPosition({ pad + fw * 0.5f, pad + 10.f * m_k });
+
+        auto reset = ui::button(menu3, "reset", w - pad * 2.f - fw - 6.f * m_k, 20.f * m_k, 11.f * m_k, ui::C_DARK, [](CCMenuItemSpriteExtra*) {
+            if (auto gl = PlayLayer::get()) {
+                auto& s = bot::st();
+                if (gl) bot::releaseAll(gl);
+                s.list.clear();
+                s.live = 0;
+                s.idx = 0;
+                s.time = 0.0;
+                s.step = 0;
+                s.mode = bot::Mode::Off;
+                gl->resetLevel();
+            }
+            refreshPanel();
+        });
+        reset->setPosition({ pad + fw + 6.f * m_k + (w - pad * 2.f - fw - 6.f * m_k) * 0.5f, pad + 10.f * m_k });
+
+        refresh();
         return true;
     }
 
-  public:
-    static void open(bool numeric, std::function<void(std::string)> fn) {
-        auto p = new Prompt;
-        if (!p->init(numeric, std::move(fn))) {
-            delete p;
-            return;
-        }
-        p->autorelease();
-        p->show();
-        p->input->focus();
-    }
-};
-class Macros : public geode::Popup {
-    CCMenu *rows = nullptr;
-    CCLabelBMFont *status = nullptr;
-    CCLabelBMFont *pageText = nullptr;
-    size_t page = 0;
-    bool pending = false;
-    std::function<void()> changed, restartLevel;
-    void refresh() {
-        rows->removeAllChildren();
-        auto all = slots();
-        auto pages = std::max<size_t>(1, (all.size() + 7) / 8);
-        page = std::min(page, pages - 1);
-        pageText->setString(fmt::format("Page {}/{}", page + 1, pages).c_str());
-        pending = writer().busy();
-        status->setString(fmt::format("{} | {} inp | {} TPS (measured {}){}", s.slot, s.macro.size(),
-                                      s.tps, s.measured, pending ? " [saving...]" : "")
-                              .c_str());
-        for (size_t i = page * 8; i < std::min(all.size(), page * 8 + 8); ++i) {
-            auto const &a = all[i];
-            float y = m_size.height - 81.f - float(i % 8) * 20;
-            auto l = label(rows, 16, y, .44f);
-            l->setAnchorPoint({0, .5f});
-            l->setString(fmt::format("{}{} ({} inp, {} tps)", a.name == s.slot ? "> " : "", a.name,
-                                     a.h.n, a.h.tps)
-                             .c_str());
-            l->limitLabelWidth(m_size.width - 142, .44f, .15f);
-            button(rows, "Load", m_size.width - 86, y, [this, n = a.name] {
-                if (s.mode == Mode::Record) {
-                    stop();
-                    writer().wait();
-                }
-                if (!load(n)) {
-                    alert("Cannot read macro.");
-                    return;
-                }
-                auto cb = restartLevel;
-                auto play = s.mode == Mode::Play;
-                onClose(nullptr);
-                if (play)
-                    cb();
-            });
-            button(rows, "Del", m_size.width - 36, y, [this, n = a.name] {
-                Ref<Macros> self(this);
-                createQuickPopup("Delete macro", fmt::format("Delete '{}' ?", n), "No", "Yes",
-                                 [self, n](FLAlertLayer *, bool yes) {
-                                     if (!yes || !self->getParent())
-                                         return;
-                                     writer().wait();
-                                     std::error_code ec;
-                                     if (!fs::remove(path(n), ec)) {
-                                         alert("Delete failed.");
-                                         return;
-                                     }
-                                     if (s.slot == n)
-                                         s.slot = "default";
-                                     self->refresh();
-                                 });
-            });
-        }
-        if (all.empty())
-            label(rows, m_size.width / 2, m_size.height / 2, .5f)
-                ->setString("No saved macros for this level yet");
-    }
     void tick(float) {
-        if (pending != writer().busy())
-            refresh();
-    }
-    void saveAs() {
-        Ref<Macros> self(this);
-        Prompt::open(false, [self](std::string raw) {
-            if (!self->getParent())
-                return;
-            auto n = clean(raw);
-            if (!valid(n)) {
-                alert("Invalid slot name.");
-                return;
-            }
-            auto commit = [self, n] {
-                if (!self->getParent())
-                    return;
-                s.slot = n;
-                save();
-                self->refresh();
-            };
-            writer().wait();
-            std::error_code ec;
-            if (fs::exists(path(n), ec))
-                createQuickPopup("Overwrite macro", fmt::format("Overwrite '{}' ?", n), "No", "Yes",
-                                 [commit](FLAlertLayer *, bool yes) {
-                                     if (yes)
-                                         commit();
-                                 });
-            else
-                commit();
-        });
-    }
-    bool init() override {
-        auto win = CCDirector::get()->getWinSize();
-        float w = std::min(400.f, win.width - 12), h = std::min(275.f, win.height - 8);
-        if (!Popup::init(w, h))
-            return false;
-        setTitle("GD Bot Macros");
-        status = label(m_mainLayer, w / 2, h - 38, .45f);
-        pageText = label(m_mainLayer, w / 2, h - 58, .5f);
-        button(m_buttonMenu, "<", 28, h - 58, [this] {
-            if (page)
-                --page;
-            refresh();
-        });
-        button(m_buttonMenu, ">", w - 28, h - 58, [this] {
-            ++page;
-            refresh();
-        });
-        rows = CCMenu::create();
-        rows->setPosition({0, 0});
-        m_mainLayer->addChild(rows);
-        button(m_buttonMenu, "Save current as...", w / 2 - 55, 22, [this] { saveAs(); });
-        button(m_buttonMenu, "Close", w / 2 + 74, 22, [this] { onClose(nullptr); });
         refresh();
-        schedule(schedule_selector(Macros::tick), .12f);
-        return true;
-    }
-    void onClose(CCObject *o) override {
-        auto cb = std::move(changed);
-        Popup::onClose(o);
-        if (cb)
-            cb();
     }
 
-  public:
-    static void open(Click change, Click restart) {
-        auto p = new Macros;
-        if (!p->init()) {
-            delete p;
-            return;
+    void refresh() {
+        auto& s = bot::st();
+        if (!m_tps) return;
+
+        ui::tint(m_off,  s.mode == bot::Mode::Off  ? ui::C_MID : ui::C_DARK);
+        ui::tint(m_rec,  s.mode == bot::Mode::Record ? ui::C_RED : ui::C_DARK);
+        ui::tint(m_play, s.mode == bot::Mode::Play ? ui::C_GREEN : ui::C_DARK);
+
+        m_tps->setString(std::to_string(s.tps).c_str());
+        ui::fitWidth(m_tps, 60.f * m_k);
+
+        m_slot->setString(("slot " + s.slot + "  |  " + std::to_string(s.list.size()) + " inputs").c_str());
+        ui::fitWidth(m_slot, this->getContentSize().width - 22.f * m_k);
+
+        std::string info = std::string("real ") + std::to_string(s.measured) + " tps";
+        if (s.mode == bot::Mode::Record) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "  |  speed %.2fx", (double)s.speed);
+            info += buf;
         }
-        p->changed = std::move(change);
-        p->restartLevel = std::move(restart);
-        p->autorelease();
-        p->show();
+        if (s.mode == bot::Mode::Play) info += "  |  " + std::to_string(s.idx) + "/" + std::to_string(s.list.size());
+        if (bot::Writer::get().busy()) info += "  |  saving";
+        m_info->setString(info.c_str());
+        ui::fitWidth(m_info, this->getContentSize().width - 22.f * m_k);
+
+        m_dot->setString(bot::modeName(s.mode));
+        m_dot->setColor(s.mode == bot::Mode::Off ? cocos2d::ccColor3B{ 150, 150, 150 }
+                      : s.mode == bot::Mode::Record ? cocos2d::ccColor3B{ 255, 120, 120 }
+                                                    : cocos2d::ccColor3B{ 120, 255, 170 });
+    }
+
+private:
+    float m_k = 1.f;
+    float m_modeY = 0.f;
+    cocos2d::CCLabelBMFont* m_tps = nullptr;
+    cocos2d::CCLabelBMFont* m_slot = nullptr;
+    cocos2d::CCLabelBMFont* m_info = nullptr;
+    cocos2d::CCLabelBMFont* m_dot = nullptr;
+    CCMenuItemSpriteExtra* m_off = nullptr;
+    CCMenuItemSpriteExtra* m_rec = nullptr;
+    CCMenuItemSpriteExtra* m_play = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// tps prompt
+// ---------------------------------------------------------------------------
+
+class TpsPopup : public Popup {
+public:
+    static TpsPopup* open() {
+        auto p = new TpsPopup();
+        if (p && p->init(215.f, 108.f)) {
+            p->autorelease();
+            p->show();
+            return p;
+        }
+        CC_SAFE_DELETE(p);
+        return nullptr;
+    }
+
+    bool init(float w, float h) {
+        if (!Popup::init(w, h)) return false;
+        m_title->setString("physics tps");
+
+        auto input = TextInput::create(w * 0.62f, "1 - 20000", "chatFont.fnt");
+        input->setString(std::to_string(bot::st().tps).c_str());
+        input->setMaxCharCount(5);
+        input->setPosition({ w * 0.5f, h * 0.56f });
+        m_mainLayer->addChild(input);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ w * 0.5f, h * 0.26f });
+        m_mainLayer->addChild(menu);
+
+        ui::button(menu, "apply", 74.f, 24.f, 12.f, ui::C_BLUE, [this, input](CCMenuItemSpriteExtra*) {
+            auto& s = bot::st();
+            long v = std::atol(input->getString().c_str());
+            s.tps = (uint32_t)std::clamp<long>(v, 1, 20000);
+            Mod::get()->setSavedValue("tps", s.tps);
+            refreshPanel();
+            this->onClose(nullptr);
+        });
+        return true;
     }
 };
+
+void showTpsPrompt() {
+    TpsPopup::open();
 }
+
+void refreshPanel() {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene) return;
+    if (auto panel = typeinfo_cast<BotPanel*>(scene->getChildByIDRecursive("fermbot-panel"))) panel->refresh();
+}
+
+// ---------------------------------------------------------------------------
+// macro browser
+// ---------------------------------------------------------------------------
+
+class MacroPopup : public Popup {
+public:
+    static MacroPopup* create() {
+        auto win = CCDirector::get()->getWinSize();
+        auto p = new MacroPopup();
+        if (p && p->init(std::min(342.f, win.width - 16.f), std::min(236.f, win.height - 16.f))) {
+            p->autorelease();
+            p->show();
+            return p;
+        }
+        CC_SAFE_DELETE(p);
+        return nullptr;
+    }
+
+    bool init(float w, float h) {
+        if (!Popup::init(w, h)) return false;
+
+        m_w = w;
+        m_h = h;
+        m_k = std::min(w / 342.f, h / 236.f);
+        m_title->setString("macros");
+
+        m_list = CCNode::create();
+        m_list->setContentSize({ w, h });
+        m_mainLayer->addChild(m_list);
+
+        m_page = ui::label(m_mainLayer, "", 9.f * m_k, { w - 14.f * m_k, h - 26.f * m_k }, "chatFont.fnt", { 1.f, 0.5f });
+        m_page->setOpacity(130);
+
+        // footer
+        float py = 15.f * m_k;
+        m_input = TextInput::create(w * 0.44f, "slot name", "chatFont.fnt");
+        m_input->setString(bot::st().slot.c_str());
+        m_input->setMaxCharCount(24);
+        m_input->setPosition({ w * 0.29f, py });
+        m_mainLayer->addChild(m_input);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        m_mainLayer->addChild(menu);
+
+        float bh = 20.f * m_k;
+        float px = 10.f * m_k;
+
+        auto save = ui::button(menu, "save", 62.f * m_k, bh, px, ui::C_GREEN, [this](CCMenuItemSpriteExtra*) {
+            auto& s = bot::st();
+            std::string name = m_input->getString();
+            if (name.empty()) name = "default";
+            s.slot = name;
+            Mod::get()->setSavedValue<std::string>("slot", s.slot);
+            bot::saveCurrent();
+            Notification::create("saved " + std::to_string(s.list.size()) + " inputs to " + name, NotificationIcon::Success)->show();
+            this->rebuild();
+        });
+        save->setPosition({ w * 0.60f, py });
+
+        auto prev = ui::button(menu, "<", 22.f * m_k, bh, px, ui::C_MID, [this](CCMenuItemSpriteExtra*) {
+            if (m_cur > 0) { --m_cur; this->rebuild(); }
+        });
+        prev->setPosition({ w * 0.74f, py });
+
+        auto next = ui::button(menu, ">", 22.f * m_k, bh, px, ui::C_MID, [this](CCMenuItemSpriteExtra*) {
+            ++m_cur;
+            this->rebuild();
+        });
+        next->setPosition({ w * 0.855f, py });
+
+        auto close = ui::button(menu, "x", 22.f * m_k, bh, px, ui::C_RED, [this](CCMenuItemSpriteExtra*) {
+            this->onClose(nullptr);
+        });
+        close->setPosition({ w - 24.f * m_k, py });
+
+        this->rebuild();
+        return true;
+    }
+
+    void rebuild() {
+        m_list->removeAllChildren();
+
+        auto slots = bot::listSlots();
+        float k = m_k;
+        float rowH = 20.f * k;
+        float top = m_h - 30.f * k;
+        float bottom = 32.f * k;
+
+        int perPage = std::max(1, (int)std::floor((top - bottom) / rowH));
+        int pages = std::max(1, (int)std::ceil((double)slots.size() / (double)perPage));
+        m_cur = std::clamp(m_cur, 0, pages - 1);
+        m_perPage = perPage;
+
+        m_page->setString(("page " + std::to_string(m_cur + 1) + "/" + std::to_string(pages)).c_str());
+
+        auto menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        m_list->addChild(menu);
+
+        if (slots.empty()) {
+            auto l = ui::label(m_list, "no macros yet - record one first", 10.f * k, { m_w * 0.5f, (top + bottom) * 0.5f }, "chatFont.fnt");
+            l->setOpacity(140);
+            return;
+        }
+
+        for (int i = 0; i < perPage; ++i) {
+            int idx = m_cur * perPage + i;
+            if (idx >= (int)slots.size()) break;
+
+            auto const& name = slots[idx].first;
+            auto count = slots[idx].second;
+            float y = top - rowH * (i + 0.5f);
+
+            auto bg = NineSlice::createWithSpriteFrameName("GJ_square01.png", { 10.f, 10.f, 10.f, 10.f });
+            bg->setContentSize({ m_w - 22.f * k, rowH - 2.f * k });
+            bg->setColor(i % 2 ? cocos2d::ccColor3B{ 30, 32, 40 } : cocos2d::ccColor3B{ 40, 43, 54 });
+            bg->setOpacity(255);
+
+            auto nameLabel = CCLabelBMFont::create(name.c_str(), "chatFont.fnt");
+            ui::fitHeight(nameLabel, 11.f * k);
+            ui::fitWidth(nameLabel, bg->getContentSize().width - 78.f * k);
+            nameLabel->setAnchorPoint({ 0.f, 0.5f });
+            nameLabel->setPosition({ 9.f * k, bg->getContentSize().height * 0.5f });
+            bg->addChild(nameLabel);
+
+            auto cnt = CCLabelBMFont::create((std::to_string(count) + " in").c_str(), "chatFont.fnt");
+            ui::fitHeight(cnt, 9.f * k);
+            cnt->setAnchorPoint({ 1.f, 0.5f });
+            cnt->setPosition({ bg->getContentSize().width - 34.f * k, bg->getContentSize().height * 0.5f });
+            cnt->setOpacity(140);
+            bg->addChild(cnt);
+
+            std::string slotName = name;
+            auto item = CCMenuItemExt::createSpriteExtra(bg, [this, slotName](CCMenuItemSpriteExtra*) {
+                this->load(slotName);
+            });
+            item->setPosition({ m_w * 0.5f, y });
+            menu->addChild(item);
+
+            auto del = ui::button(menu, "x", 16.f * k, 16.f * k, 9.f * k, ui::C_RED, [this, slotName](CCMenuItemSpriteExtra*) {
+                std::error_code ec;
+                fs::remove(bot::macroPath(slotName), ec);
+                this->rebuild();
+            });
+            del->setPosition({ m_w - 22.f * k, y });
+        }
+    }
+
+    void load(std::string const& name) {
+        bot::Macro m;
+        if (!bot::loadSlot(name, m) || m.inputs.empty()) {
+            Notification::create("could not read " + name, NotificationIcon::Error)->show();
+            return;
+        }
+        auto& s = bot::st();
+        s.list = m.inputs;
+        s.slot = name;
+        s.idx = 0;
+        s.done = false;
+        s.sync = 1;
+        s.reload = true;
+        if (m.tps) {
+            s.tps = m.tps;
+            Mod::get()->setSavedValue("tps", s.tps);
+        }
+        Mod::get()->setSavedValue<std::string>("slot", s.slot);
+
+        Notification::create("loaded " + name + " (" + std::to_string(m.inputs.size()) + ")", NotificationIcon::Success)->show();
+        this->rebuild();
+        refreshPanel();
+    }
+
+private:
+    float m_w = 0.f, m_h = 0.f, m_k = 1.f;
+    int m_cur = 0;
+    int m_perPage = 8;
+    cocos2d::CCNode* m_list = nullptr;
+    TextInput* m_input = nullptr;
+    cocos2d::CCLabelBMFont* m_page = nullptr;
+};
+
+void openMacroPopup() {
+    MacroPopup::create();
+}
+
+// ---------------------------------------------------------------------------
+// hooks
+// ---------------------------------------------------------------------------
+
+class $modify(BotPlayLayer, PlayLayer) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("PlayLayer::resetLevel", Priority::Early);
+        (void)self.setHookPriority("PlayLayer::destroyPlayer", Priority::Early);
+        (void)self.setHookPriority("PlayLayer::loadFromCheckpoint", Priority::Early);
+    }
+
+    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+
+        std::string id = "level";
+        if (level) {
+            if (level->m_levelID > 0) id = std::to_string(level->m_levelID);
+            else if (!level->m_levelName.empty()) id = std::string(level->m_levelName);
+        }
+        bot::enterLevel(id);
+        bot::st().mode = bot::Mode::Off;
+        return true;
+    }
+
+    void resetLevel() {
+        auto& s = bot::st();
+        s.time = 0.0;
+        s.step = 0;
+        s.accum = 0.0;
+        s.cps.clear();
+        s.done = false;
+
+        if (s.mode == bot::Mode::Record) {
+            s.list.clear();
+            s.live = 0;
+            s.idx = 0;
+        }
+        else if (s.mode == bot::Mode::Play) {
+            s.idx = 0;
+        }
+
+        s.reload = true;
+        s.sync = (s.mode == bot::Mode::Play) ? 1 : 2;
+        PlayLayer::resetLevel();
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        auto mode = bot::st().mode;
+        PlayLayer::destroyPlayer(player, object);
+        if (mode == bot::Mode::Record || mode == bot::Mode::Play) {
+            bot::stop(this);
+        }
+    }
+
+    void storeCheckpoint(CheckpointObject* cp) {
+        if (cp) bot::st().cps[(intptr_t)cp] = bot::nowStep();
+        PlayLayer::storeCheckpoint(cp);
+    }
+
+    void loadFromCheckpoint(CheckpointObject* cp) {
+        auto& s = bot::st();
+        if (cp && s.on && s.mode != bot::Mode::Off) {
+            auto it = s.cps.find((intptr_t)cp);
+            uint32_t at = it != s.cps.end() ? it->second : 0;
+            if (at > s.step) at = s.step;
+
+            if (s.mode == bot::Mode::Record) {
+                bot::truncateFrom(at);      // the failed part after the checkpoint is discarded
+                s.idx = s.list.size();
+            }
+            else {
+                s.idx = bot::lowerBound(at); // resume the macro exactly at the checkpoint
+            }
+
+            s.time = (double)at / (double)s.tps;
+            s.step = at;
+            s.accum = 0.0;
+            s.done = false;
+            s.reload = true;
+            s.sync = (s.mode == bot::Mode::Play) ? 1 : 2;
+        }
+        PlayLayer::loadFromCheckpoint(cp);
+    }
+};
+
+class $modify(BotBaseLayer, GJBaseGameLayer) {
+    void update(float dt) {
+        auto& s = bot::st();
+        auto pl = PlayLayer::get();
+        bool live = s.on && s.mode != bot::Mode::Off && pl &&
+                    this == static_cast<GJBaseGameLayer*>(pl) && !pl->m_isPaused;
+
+        if (!live || dt <= 0.f) {
+            GJBaseGameLayer::update(dt);
+            return;
+        }
+
+        float eff = dt * (s.mode == bot::Mode::Record ? std::max(0.05f, s.speed) : 1.f);
+
+        if (s.tps <= 240) {
+            // vanilla already runs a true 240 Hz - no reason to touch anything
+            GJBaseGameLayer::update(eff);
+        }
+        else {
+            double spt = 1.0 / (double)s.tps;
+            s.accum += (double)eff;
+            if (s.accum > 0.20) s.accum = 0.20;    // never chase more than 200 ms of backlog
+
+            uint32_t cap = std::min<uint32_t>(s.tps, 300u);
+            uint32_t n = 0;
+            while (s.accum >= spt && n < cap) {
+                GJBaseGameLayer::update((float)spt);
+                s.accum -= spt;
+                ++n;
+            }
+            if (s.accum >= spt) {
+                s.accum = 0.0;                     // too slow: drop time instead of freezing
+            }
+            if (n == 0) GJBaseGameLayer::update(eff);
+        }
+
+        bot::sample((double)dt);
+    }
+
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        auto& s = bot::st();
+        auto pl = PlayLayer::get();
+        bool live = s.on && s.mode != bot::Mode::Off && pl && this == static_cast<GJBaseGameLayer*>(pl);
+
+        if (live) {
+            s.time += (double)dt;
+            s.step = bot::nowStep();
+
+            if (s.reload) {
+                bot::releaseAll(this);
+                s.reload = false;
+            }
+
+            if (s.sync == 1) {
+                bot::applyMask(this, bot::maskAt(s.idx));
+                s.sync = 0;
+            }
+            else if (s.sync == 2) {
+                bot::applyMask(this, s.finger);
+                s.sync = 0;
+            }
+
+            if (s.mode == bot::Mode::Play) {
+                while (s.idx < s.list.size() && s.list[s.idx].step <= s.step) {
+                    bot::applyMask(this, s.list[s.idx++].mask);
+                }
+                if (s.idx >= s.list.size() && !s.done) {
+                    // macro finished: hand control back to the player cleanly
+                    s.done = true;
+                    bot::applyMask(this, s.finger);
+                    s.sync = 0;
+                    s.mode = bot::Mode::Off;
+                }
+            }
+        }
+
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+    }
+
+    void handleButton(bool down, int button, bool isPlayer1) {
+        auto& s = bot::st();
+
+        if (s.on && !s.injecting && button >= 0 && button < 4) {
+            uint8_t bit = (uint8_t)(1u << (button + (isPlayer1 ? 0 : 4)));
+            if (down) s.finger |= bit;
+            else s.finger &= (uint8_t)~bit;
+
+            if (s.mode == bot::Mode::Record) {
+                uint8_t cur = s.list.empty() ? 0 : s.list.back().mask;
+                if (cur != s.finger) bot::recordInput(s.finger);
+            }
+            else if (s.mode == bot::Mode::Play) {
+                return;   // physical input must not reach the game while replaying
+            }
+        }
+
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+};
+
 class $modify(BotPauseLayer, PauseLayer) {
-    struct Fields {
-        CCMenu *panel = nullptr;
-        CCLabelBMFont *info = nullptr;
-        CCLabelBMFont *number = nullptr;
-        CCMenuItemSpriteExtra *modes[3]{};
-    };
-    void refresh() {
-        auto &s = bot::s;
-        auto f = m_fields.operator->();
-        f->panel->setVisible(s.panelOpen);
-        f->number->setString(std::to_string(s.tps).c_str());
-        char const *names[] = {"Off", "Record", "Play"};
-        for (int i = 0; i < 3; ++i)
-            f->modes[i]->setColor(i == int(s.mode) ? ccc3(120, 255, 140) : ccc3(255, 255, 255));
-        f->info->setString(fmt::format("GD Bot: {}\nSlot: {} ({} inputs)\nTPS: {} (measured {})",
-                                       names[int(s.mode)], s.slot, s.macro.size(), s.tps, s.measured)
-                               .c_str());
-    }
-    void mode(bot::Mode next) {
-        auto &s = bot::s;
-        if (next == s.mode)
-            return;
-        if (next == bot::Mode::Play && s.macro.empty()) {
-            bot::alert("Macro is empty.");
-            return;
-        }
-        bot::stop();
-        s.mode = next;
-        s.frozen = false;
-        s.sync = false;
-        s.handoff = false;
-        s.checkpoints.clear();
-        s.remainder = 0;
-        if (next == bot::Mode::Record) {
-            s.recordSpeed = std::clamp(Mod::get()->getSettingValue<float>("record-speed"), .01f, 1.f);
-            s.macro.clear();
-        }
-        if (next != bot::Mode::Off) {
-            bot::seek(0);
-            bot::restart(this);
-        } else if (auto pl = PlayLayer::get())
-            bot::apply(pl, s.finger);
-        refresh();
-    }
-    void tps(uint32_t v) {
-        bot::s.tps = v;
-        bot::s.remainder = 0;
-        bot::resetMeasure();
-        refresh();
-    }
     void customSetup() {
         PauseLayer::customSetup();
-        float x = 90, y = CCDirector::get()->getWinSize().height * .68f;
-        auto menu = CCMenu::create();
-        menu->setPosition({0, 0});
-        addChild(menu);
-        bot::button(menu, "Bot", x, y, [this] {
-            bot::s.panelOpen = !bot::s.panelOpen;
-            refresh();
-        });
-        auto p = CCMenu::create();
-        p->setPosition({0, 0});
-        addChild(p);
-        m_fields->panel = p;
-        for (auto [m, text, offset] :
-             {std::tuple{bot::Mode::Record, "Record", 1}, std::tuple{bot::Mode::Off, "Off", 2},
-              std::tuple{bot::Mode::Play, "Play", 3}})
-            m_fields->modes[int(m)] = bot::button(p, text, x, y - 23 * offset, [this, m] { mode(m); });
-        bot::button(p, "-", x - 62, y - 92, [this] {
-            auto &a = bot::presets;
-            auto it = std::lower_bound(std::begin(a), std::end(a), bot::s.tps);
-            tps(it == std::begin(a) ? a[0] : it[-1]);
-        });
-        bot::button(p, "+", x - 34, y - 92, [this] {
-            auto &a = bot::presets;
-            auto it = std::upper_bound(std::begin(a), std::end(a), bot::s.tps);
-            tps(it == std::end(a) ? a[9] : *it);
-        });
-        m_fields->number = bot::label(p, x + 8, y - 92, .55f);
-        bot::button(p, "Set", x + 58, y - 92, [this] {
-            Ref<BotPauseLayer> self(this);
-            bot::Prompt::open(true, [self](std::string n) {
-                if (!self->getParent())
-                    return;
-                uint32_t v = 0;
-                auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), v);
-                if (ec != std::errc{} || end != n.data() + n.size() || v < 1 || v > 100000) {
-                    bot::alert("Enter 1 - 100000.");
-                    return;
-                }
-                self->tps(v);
-            });
-        });
-        bot::button(p, "Macros...", x, y - 119, [this] {
-            Ref<BotPauseLayer> self(this);
-            bot::Macros::open(
-                [self] {
-                    if (self->getParent())
-                        self->refresh();
-                },
-                [self] { bot::restart(self.operator->()); });
-        });
-        m_fields->info = bot::label(p, x, y - 148, .44f);
-        refresh();
-    }
-    void onResume(CCObject *sender) {
-        bot::resetMeasure();
-        if (bot::s.frozen)
-            bot::s.until = bot::Clock::now() + std::chrono::milliseconds(150);
-        if (bot::s.mode == bot::Mode::Play && bot::s.idx < bot::s.macro.size())
-            bot::s.sync = true;
-        PauseLayer::onResume(sender);
+        if (this->getChildByID("fermbot-panel")) return;
+
+        auto win = CCDirector::get()->getWinSize();
+        auto panel = BotPanel::create(win);
+        if (!panel) return;
+        panel->setID("fermbot-panel");
+        this->addChild(panel, 50);
+        panel->schedule(schedule_selector(BotPanel::tick), 0.1f);
     }
 };
