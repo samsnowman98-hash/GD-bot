@@ -1,74 +1,54 @@
-name: Build Geode Mod
+name: Build FermBot
 
 on:
   push:
   workflow_dispatch:
 
+env:
+  NDK_VERSION: '29.0.14206865'
+
 jobs:
   build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        config:
-          - name: Windows
+        include:
+          - target: Win64
             os: windows-latest
-
-          - name: Android32
+          - target: Android32
             os: ubuntu-latest
-            target: Android32
-
-          - name: Android64
+          - target: Android64
             os: ubuntu-latest
-            target: Android64
-
-    name: ${{ matrix.config.name }}
-    runs-on: ${{ matrix.config.os }}
-
     steps:
       - uses: actions/checkout@v4
-
-      # Фиксируем NDK r26d для Android (защита от багов NDK 29)
-      - name: Set up NDK
-        if: startsWith(matrix.config.target, 'Android')
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r26d
-
-      - name: Build the mod
-        uses: geode-sdk/build-geode-mod@main
-        with:
-          combine: true
-          target: ${{ matrix.config.target }}
-
-      # ВРЕМЕННЫЙ диагностический шаг
-      - name: Find input methods
-        if: always() && startsWith(matrix.config.target, 'Android')
+      - name: Ensure Android NDK is installed
+        if: startsWith(matrix.target, 'Android')
+        shell: bash
         run: |
-          FILE=/home/runner/work/GD-bot/GD-bot/build/bindings/bindings/Geode/binding/GJBaseGameLayer.hpp
-          if [ -f "$FILE" ]; then
-            echo "=== handleButton ==="
-            grep -n "handleButton" "$FILE" || echo none
-            echo "=== queueButton / QueuedButton / m_queuedButtons ==="
-            grep -n "queueButton\|QueuedButton\|m_queuedButtons" "$FILE" || echo none
-            echo "=== all lines containing 'button' (case-insensitive) ==="
-            grep -ni "button" "$FILE"
-          else
-            echo "File not found: $FILE"
-            echo "Searching for GJBaseGameLayer.hpp anywhere under build/..."
-            find /home/runner/work/GD-bot/GD-bot/build -iname "GJBaseGameLayer.hpp"
+          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           fi
+      - name: Build FermBot
+        uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        with:
+          sdk: given
+          target: ${{ matrix.target }}
+          android-min-sdk: '23'
+          android-ndk-version: ${{ env.NDK_VERSION }}
+          combine: true
 
   package:
-    name: Package Mod
-    needs: ['build']
+    name: Package FermBot
+    needs: build
     runs-on: ubuntu-latest
-
     steps:
-      # Упаковывает Windows (.dll), Android32 (.so) и Android64 (.so) в один файл .geode
-      - uses: geode-sdk/build-geode-mod/combine@main
-        id: build
-
+      - name: Merge platform packages
+        id: merge
+        uses: geode-sdk/build-geode-mod/combine@dce36b35e1c3d9d8af92347760b12eba3caf4004
       - uses: actions/upload-artifact@v4
         with:
-          name: CBF-TAS-Bot-Universal
-          path: ${{ steps.build.outputs.build-output }}
+          name: FermBot-Win64-Android32-Android64
+          path: ${{ steps.merge.outputs.build-output }}
+          if-no-files-found: error
