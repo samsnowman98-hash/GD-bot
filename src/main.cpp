@@ -1,4 +1,4 @@
-// FermBot v1.1.1 — real physics TPS + macro engine
+// FermBot v1.1.2 — real physics TPS + macro engine
 //
 // Key design notes:
 //  * GD 2.2 computes its own step count from the frame delta
@@ -75,10 +75,11 @@ struct State {
     uint32_t tps = 240;
     float speed = 1.f;
 
-    // game time (seconds) advanced while the bot is active, and the macro step
-    // index derived from it
-    double time = 0.0;
-    uint32_t step = 0;
+    // one macro step == one processCommands() call, so steps are counted, not
+    // derived from a float clock. Record and playback are then in the same
+    // units by construction and no rounding can shift an input by a tick.
+    uint32_t tick = 0;   // next tick that will be simulated
+    uint32_t step = 0;   // tick currently being simulated
 
     std::vector<Input> list;
     size_t idx = 0;
@@ -102,6 +103,10 @@ struct State {
 
     std::string level;
     std::string slot = "default";
+
+    // tps the loaded macro was recorded at: playback has to run the physics at
+    // that rate, otherwise the same tick indices mean a different amount of time
+    uint32_t listTps = 240;
 
     uint32_t live = 0;   // inputs captured this attempt
 
@@ -130,10 +135,7 @@ inline State& st() {
 // ---------------------------------------------------------------------------
 
 inline uint32_t nowStep() {
-    auto& s = st();
-    double v = s.time * (double)s.tps;
-    if (v < 0.0) return 0;
-    return (uint32_t)std::llround(v);
+    return st().tick;
 }
 
 inline uint8_t maskAt(size_t idx) {
@@ -188,7 +190,7 @@ inline void releaseAll(GJBaseGameLayer* gl) {
 
 inline void recordInput(uint8_t mask) {
     auto& s = st();
-    uint32_t step = nowStep();
+    uint32_t step = s.tick;
 
     if (s.recFresh) {
         // first input of a fresh attempt: everything from here on belongs to
@@ -397,9 +399,9 @@ inline void sample(double realDt) {
     auto& s = st();
     s.tpsTimer += realDt;
     if (s.tpsTimer >= 0.25) {
-        double v = (double)(s.step - s.stepAt) / s.tpsTimer;
+        double v = (double)(s.tick - s.stepAt) / s.tpsTimer;
         s.measured = (uint32_t)std::llround(std::max(0.0, v));
-        s.stepAt = s.step;
+        s.stepAt = s.tick;
         s.tpsTimer = 0.0;
     }
 }
@@ -414,7 +416,7 @@ inline void enterLevel(std::string const& level) {
 
     s.on = true;
     s.level = level;
-    s.time = 0.0;
+    s.tick = 0;
     s.step = 0;
     s.stepAt = 0;
     s.measured = 0;
@@ -436,14 +438,27 @@ inline void enterLevel(std::string const& level) {
     s.slot = Mod::get()->getSavedValue<std::string>("slot", "default");
     s.speed = Mod::get()->getSettingValue<float>("record-speed");
 
-    s.list.clear();
     if (keep == Mode::Play) {
+        s.list.clear();
         Macro m;
-        if (loadSlot(s.slot, m)) s.list = m.inputs;
+        if (loadSlot(s.slot, m)) {
+            s.list = m.inputs;
+            s.listTps = m.tps;
+            if (m.tps) {
+                s.tps = m.tps;
+                Mod::get()->setSavedValue("tps", s.tps);
+            }
+        }
         s.sync = 1;
         s.reload = true;
     }
+    else if (keep == Mode::Record) {
+        s.recFresh = true;   // keep the take, cut it on the first new input
+        s.listTps = s.tps;
+        s.sync = 2;
+    }
     else {
+        s.list.clear();
         s.sync = 2;
     }
     s.mode = keep;
@@ -585,7 +600,7 @@ public:
         // header -------------------------------------------------------------
         auto title = ui::label(this, "FermBot", 14.f * m_k, { pad, y }, "bigFont.fnt", { 0.f, 0.5f });
         float tx = pad + title->getContentSize().width + 6.f * m_k;
-        auto ver = ui::label(this, "v1.1.1", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
+        auto ver = ui::label(this, "v1.1.2", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
         ver->setOpacity(120);
 
         m_dot = ui::label(this, "", 10.f * m_k, { w - pad, y }, "chatFont.fnt", { 1.f, 0.5f });
@@ -609,6 +624,7 @@ public:
             auto item = ui::button(menu, text, bw, bh, 10.f * m_k, col, [mode](CCMenuItemSpriteExtra*) {
                 auto& s = bot::st();
                 auto gl = static_cast<GJBaseGameLayer*>(PlayLayer::get());
+                uint32_t progressed = s.tick;
                 if (s.mode == mode) {
                     bot::stop(gl);
                 }
@@ -621,23 +637,46 @@ public:
                         s.list.clear();
                         s.live = 0;
                         s.idx = 0;
-                        s.time = 0.0;
+                        s.tick = 0;
                         s.step = 0;
                         s.dead = false;
                         s.recFresh = false;
+                        s.listTps = s.tps;
+                        if (s.finger) s.list.push_back({ 0, s.finger });
                         s.sync = 2;          // keep whatever the player is holding
                     }
                     else if (mode == bot::Mode::Play) {
                         if (s.list.empty()) { // nothing in memory yet - pull the selected slot
                             bot::Macro m;
-                            if (bot::loadSlot(s.slot, m)) s.list = m.inputs;
+                            if (bot::loadSlot(s.slot, m)) {
+                                s.list = m.inputs;
+                                s.listTps = m.tps;
+                            }
+                        }
+                        if (s.list.empty()) {
+                            Notification::create("nothing to play", NotificationIcon::Error)->show();
+                            s.mode = bot::Mode::Off;
+                            refreshPanel();
+                            return;
                         }
                         s.idx = 0;
+                        s.tick = 0;
+                        s.step = 0;
                         s.done = false;
                         s.dead = false;
                         s.recFresh = false;
                         s.reload = true;
                         s.sync = 1;          // start from the exact state the macro expects
+                        if (s.listTps) {
+                            s.tps = s.listTps;
+                            Mod::get()->setSavedValue("tps", s.tps);
+                        }
+                    }
+
+                    // a macro is indexed from the attempt start, so arming in the
+                    // middle of a run would shift every input
+                    if (progressed > 2) {
+                        if (auto pl = PlayLayer::get()) pl->resetLevel();
                     }
                 }
                 refreshPanel();
@@ -711,8 +750,10 @@ public:
                 s.list.clear();
                 s.live = 0;
                 s.idx = 0;
-                s.time = 0.0;
+                s.tick = 0;
                 s.step = 0;
+                s.dead = false;
+                s.recFresh = false;
                 s.mode = bot::Mode::Off;
                 gl->resetLevel();
             }
@@ -985,10 +1026,13 @@ public:
         s.list = m.inputs;
         s.slot = name;
         s.idx = 0;
+        s.tick = 0;
+        s.step = 0;
         s.done = false;
         s.sync = 1;
         s.reload = true;
         if (m.tps) {
+            s.listTps = m.tps;
             s.tps = m.tps;
             Mod::get()->setSavedValue("tps", s.tps);
         }
@@ -1035,9 +1079,14 @@ class $modify(BotPlayLayer, PlayLayer) {
         return true;
     }
 
+    ~BotPlayLayer() {
+        auto& s = bot::st();
+        if (s.mode == bot::Mode::Record && !s.list.empty()) bot::saveCurrent();
+    }
+
     void resetLevel() {
         auto& s = bot::st();
-        s.time = 0.0;
+        s.tick = 0;
         s.step = 0;
         s.stepAt = 0;
         s.accum = 0.0;
@@ -1106,7 +1155,7 @@ class $modify(BotPlayLayer, PlayLayer) {
                 s.idx = bot::lowerBound(at); // resume the macro exactly at the checkpoint
             }
 
-            s.time = (double)at / (double)s.tps;
+            s.tick = at;
             s.step = at;
             s.accum = 0.0;
             s.done = false;
@@ -1160,11 +1209,10 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
         auto& s = bot::st();
         auto pl = PlayLayer::get();
         bool live = s.on && s.mode != bot::Mode::Off && !s.dead && pl &&
-                    this == static_cast<GJBaseGameLayer*>(pl);
+                    this == static_cast<GJBaseGameLayer*>(pl) && !pl->m_isPaused;
 
         if (live) {
-            s.time += (double)dt;
-            s.step = bot::nowStep();
+            s.step = s.tick;
 
             if (s.reload) {
                 bot::releaseAll(this);
@@ -1192,6 +1240,8 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
                     s.sync = 0;
                 }
             }
+
+            ++s.tick;
         }
 
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
