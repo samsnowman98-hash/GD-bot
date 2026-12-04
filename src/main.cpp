@@ -1,21 +1,34 @@
-// FermBot v1.2.0 — fixed-step physics TPS + macro engine
+// FermBot v1.3.0 — fixed-step physics TPS + macro engine
 //
-// Design:
-//  * Every outer GJBaseGameLayer::update() call advances exactly 1/tps seconds
-//    of game time, so the game's own formula yields exactly one physics step.
-//  * A real-time accumulator feeds those fixed steps. Backlog is never dropped:
-//    when the device cannot keep up the game slows down and catches up later.
-//  * One processCommands() call == one macro tick, counted (never float-derived).
-//  * Speed (slow-mo / fast-forward) only changes how fast the accumulator fills,
-//    never the step size. Speed changes are recorded in the macro as tick-indexed
-//    events, so playback reproduces the recording exactly.
-//  * tps < 240 is clamped to 240 (vanilla subdivides smaller steps itself).
+// Architecture (single source of truth):
+//
+//   PlayLayer::update(realDt)          <-- ONE fixed-step driver
+//     accumulator += realDt * speed
+//     while (accumulator >= 1/tps) {
+//         PlayLayer::update(1/tps)     <-- everything under PlayLayer steps at 1/tps
+//     }
+//
+//   GJBaseGameLayer::processCommands() <-- ONE macro tick per full (non-half) tick
+//
+// Consequences:
+//  * Physics step size is always exactly 1/tps; speed never changes it.
+//  * Speed scales the time reaching the whole PlayLayer subtree: player,
+//    particles, actions, animations, camera. The pause menu is a sibling of
+//    PlayLayer, so it is never affected.
+//  * processCommands is invoked by the game, once per physics step; the bot only
+//    reads isHalfTick to avoid counting a half tick as a macro tick.
+//  * The original processCommands runs BEFORE injection, so an injected press is
+//    consumed on the next tick - the same latency a real key press has, which is
+//    what makes record and playback line up.
+//  * Backlog is never dropped: a slow device slows the game down and catches up.
+//  * tps < 240 is clamped to 240 because vanilla subdivides smaller steps itself.
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/NineSlice.hpp>
+#include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 
 #include <algorithm>
@@ -47,8 +60,8 @@ using Tick = uint64_t;
 
 constexpr uint32_t MIN_TPS = 240;
 constexpr uint32_t MAX_TPS = 20000;
-constexpr uint32_t MAX_STEPS_PER_FRAME = 4096;
-constexpr double MAX_BACKLOG_SECONDS = 30.0;
+constexpr uint32_t MAX_STEPS_PER_FRAME = 2048;
+constexpr double MAX_BACKLOG_SECONDS = 5.0;
 
 enum class Mode : uint8_t { Off, Record, Play };
 
@@ -87,10 +100,10 @@ struct State {
     uint32_t tps = MIN_TPS;
 
     float speed = 1.f;       // current simulation speed
-    float baseSpeed = 1.f;   // speed at tick 0 of the macro
+    float baseSpeed = 1.f;   // speed at macro tick 0
 
-    Tick tick = 0;           // next tick to be simulated
-    Tick step = 0;           // tick currently simulated
+    Tick tick = 0;           // next macro tick
+    Tick step = 0;           // macro tick being simulated
 
     std::vector<Input> list;
     size_t idx = 0;
@@ -104,6 +117,7 @@ struct State {
 
     // 0 = nothing, 1 = resync to macro state, 2 = resync to keyboard
     int sync = 0;
+
     bool reload = false;
     bool done = false;
     bool dead = false;
@@ -111,9 +125,8 @@ struct State {
     bool resumedFromCp = false;
     bool recFresh = false;
 
+    // true only while a fixed step is being executed
     bool inFixedUpdate = false;
-    uint32_t commandsInUpdate = 0;
-    bool mismatchWarned = false;
 
     double accumulator = 0.0;
     bool overloaded = false;
@@ -127,7 +140,7 @@ struct State {
     std::string level;
     std::string slot = "default";
     uint32_t listTps = MIN_TPS;
-    std::string macroLevel;  // level the loaded macro was recorded on
+    std::string macroLevel;
 
     uint32_t live = 0;
 };
@@ -154,7 +167,7 @@ inline bool isCurrent(GJBaseGameLayer* gl) {
 inline Tick nowStep() { return st().tick; }
 
 // ---------------------------------------------------------------------------
-// timeline helpers
+// timeline
 // ---------------------------------------------------------------------------
 
 inline size_t lowerBound(Tick step) {
@@ -169,7 +182,7 @@ inline size_t speedLowerBound(Tick step) {
         [](SpeedEvent const& a, Tick b) { return a.step < b; }) - s.speedEvents.begin());
 }
 
-// first speed event with step > given step
+// first speed event strictly after `step`
 inline size_t speedUpperBound(Tick step) {
     auto& s = st();
     return (size_t)(std::upper_bound(s.speedEvents.begin(), s.speedEvents.end(), step,
@@ -198,8 +211,8 @@ inline void truncateFrom(Tick step) {
     s.speedEvents.erase(s.speedEvents.begin() + (std::ptrdiff_t)speedLowerBound(step), s.speedEvents.end());
 }
 
-// a restart happened in record mode: the old take is cut on the first new
-// event instead of right away, so a checkpoint resume can still win
+// A restart in record mode keeps the old take until the first new event lands,
+// so a checkpoint resume can still win the race.
 inline void cutIfFresh(Tick step) {
     auto& s = st();
     if (!s.recFresh) return;
@@ -222,39 +235,56 @@ inline void recordInput(uint8_t mask) {
     s.live++;
 }
 
-// change speed from the UI; recorded as an event while recording
-inline void setSpeed(float v) {
+inline void recordSpeedEvent(float v) {
+    auto& s = st();
+    if (s.mode != Mode::Record || s.dead || s.resetting) return;
+
+    v = clampSpeed(v);
+    Tick step = s.tick;
+    cutIfFresh(step);
+
+    if (!s.speedEvents.empty() && s.speedEvents.back().step == step) {
+        s.speedEvents.back().speed = v;
+        return;
+    }
+    s.speedEvents.push_back({ step, v });
+}
+
+// Live speed change from the UI / settings. Applied immediately, never deferred
+// to a level re-entry. Playback speed is owned by the macro and is not editable
+// by hand.
+inline void setSpeedLive(float v) {
     auto& s = st();
     v = clampSpeed(v);
-    if (s.mode == Mode::Play) return;   // playback speed comes from the macro
+
+    if (s.mode == Mode::Play) return;
+
     if (std::abs(s.speed - v) < 0.0001f) return;
+
     s.speed = v;
 
-    if (s.mode == Mode::Record && !s.dead) {
-        Tick step = s.tick;
-        cutIfFresh(step);
-        if (!s.speedEvents.empty() && s.speedEvents.back().step == step) {
-            s.speedEvents.back().speed = v;
-        } else {
-            s.speedEvents.push_back({ step, v });
-        }
-    }
+    if (s.mode == Mode::Record) recordSpeedEvent(v);
 }
 
 // ---------------------------------------------------------------------------
-// input injection
+// injection
 // ---------------------------------------------------------------------------
 
 inline void applyMask(GJBaseGameLayer* gl, uint8_t mask) {
     if (!gl) return;
     auto& s = st();
+
     uint8_t diff = (uint8_t)(mask ^ s.held);
     if (!diff) return;
 
     s.injecting = true;
     for (int b = 0; b < 4; ++b) {
-        if (diff & (1u << b)) gl->handleButton(((mask >> b) & 1u) != 0, b, true);
-        if (diff & (1u << (b + 4))) gl->handleButton(((mask >> (b + 4)) & 1u) != 0, b, false);
+        if (diff & (1u << b)) {
+            gl->handleButton(((mask >> b) & 1u) != 0, b, true);
+        }
+        if (diff & (1u << (b + 4))) {
+            gl->handleButton(((mask >> (b + 4)) & 1u) != 0, b, false);
+        }
     }
     s.injecting = false;
     s.held = mask;
@@ -263,6 +293,7 @@ inline void applyMask(GJBaseGameLayer* gl, uint8_t mask) {
 inline void releaseAll(GJBaseGameLayer* gl) {
     if (!gl) return;
     auto& s = st();
+
     s.injecting = true;
     for (int b = 0; b < 4; ++b) {
         gl->handleButton(false, b, true);
@@ -273,7 +304,7 @@ inline void releaseAll(GJBaseGameLayer* gl) {
 }
 
 // ---------------------------------------------------------------------------
-// serialisation (older macro files stay readable)
+// serialisation (older files stay readable)
 // ---------------------------------------------------------------------------
 
 inline bool parseU64(std::string const& t, uint64_t& out) {
@@ -321,24 +352,32 @@ inline std::string toText(Macro const& m) {
             << ((in.mask >> 2) & 1u) << ','
             << ((in.mask >> 3) & 1u) << '\n';
     }
+
     for (auto const& e : m.speedEvents) {
-        out << "speed-event=" << e.step << ',' << std::setprecision(9) << e.speed << '\n';
+        out << "speed-event=" << e.step << ','
+            << std::setprecision(9) << e.speed << '\n';
     }
+
     return out.str();
 }
 
 inline bool fromText(std::string const& data, Macro& out) {
     out = Macro{};
+
     std::istringstream in(data);
     std::string line;
     bool any = false;
 
     while (std::getline(in, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
         if (line.empty()) continue;
 
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
+
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
 
@@ -352,15 +391,21 @@ inline bool fromText(std::string const& data, Macro& out) {
             float v = 1.f;
             if (parseF(val, v)) out.speed = v;
         }
-        else if (key == "level") out.level = val;
-        else if (key == "slot") out.slot = val;
+        else if (key == "level") {
+            out.level = val;
+        }
+        else if (key == "slot") {
+            out.slot = val;
+        }
         else if (key == "input") {
             auto f = splitCsv(val);
             if (f.size() < 6) continue;
 
             uint64_t step = 0, p2 = 0, jump = 0, left = 0, right = 0, down = 0;
-            if (!parseU64(f[0], step) || !parseU64(f[1], p2) || !parseU64(f[2], jump) ||
-                !parseU64(f[3], left) || !parseU64(f[4], right) || !parseU64(f[5], down)) continue;
+            if (!parseU64(f, step) || !parseU64(f, p2) || !parseU64(f, jump) ||
+                !parseU64(f, left) || !parseU64(f, right) || !parseU64(f, down)) {
+                continue;
+            }
 
             uint8_t mask = 0;
             if (p2)    mask |= 1u << 4;
@@ -369,10 +414,11 @@ inline bool fromText(std::string const& data, Macro& out) {
             if (right) mask |= 1u << 2;
             if (down)  mask |= 1u << 3;
 
-            if (!out.inputs.empty() && step < out.inputs.back().step) continue;   // unsorted
+            if (!out.inputs.empty() && step < out.inputs.back().step) continue;
             if (!out.inputs.empty() && step == out.inputs.back().step) {
-                out.inputs.back().mask = mask;                                     // same tick: last wins
-            } else {
+                out.inputs.back().mask = mask;
+            }
+            else {
                 out.inputs.push_back({ (Tick)step, mask });
             }
             any = true;
@@ -380,22 +426,26 @@ inline bool fromText(std::string const& data, Macro& out) {
         else if (key == "speed-event") {
             auto f = splitCsv(val);
             if (f.size() < 2) continue;
+
             uint64_t step = 0;
             float sp = 1.f;
-            if (!parseU64(f[0], step) || !parseF(f[1], sp)) continue;
+            if (!parseU64(f, step) || !parseF(f, sp)) continue;
+
             if (!out.speedEvents.empty() && step < out.speedEvents.back().step) continue;
             if (!out.speedEvents.empty() && step == out.speedEvents.back().step) {
                 out.speedEvents.back().speed = sp;
-            } else {
+            }
+            else {
                 out.speedEvents.push_back({ (Tick)step, sp });
             }
         }
     }
+
     return any;
 }
 
 // ---------------------------------------------------------------------------
-// paths / background writer
+// paths / writer
 // ---------------------------------------------------------------------------
 
 inline fs::path macroDir() {
@@ -408,7 +458,9 @@ inline fs::path macroDir() {
 inline std::string sanitize(std::string name) {
     if (name.empty()) return "default";
     for (auto& c : name) {
-        if (!(std::isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.')) c = '_';
+        if (!(std::isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.')) {
+            c = '_';
+        }
     }
     return name;
 }
@@ -478,7 +530,9 @@ private:
 
             {
                 std::ofstream out(job.first, std::ios::binary | std::ios::trunc);
-                if (out) out.write(job.second.data(), (std::streamsize)job.second.size());
+                if (out) {
+                    out.write(job.second.data(), (std::streamsize)job.second.size());
+                }
             }
 
             {
@@ -500,6 +554,7 @@ inline void saveCurrent() {
     m.speed = s.baseSpeed;
     m.inputs = s.list;
     m.speedEvents = s.speedEvents;
+
     Writer::get().push(macroPath(m.slot), toText(m));
 }
 
@@ -544,7 +599,6 @@ inline void resetCounters() {
     s.measuredAt = 0;
     s.measuredTimer = 0.0;
     s.measured = 0;
-    s.commandsInUpdate = 0;
     s.inFixedUpdate = false;
     s.dead = false;
     s.resetting = false;
@@ -568,7 +622,6 @@ inline void loadIntoState(Macro const& m) {
 inline void enterLevel(PlayLayer* layer, std::string const& level) {
     auto& s = st();
 
-    // re-entering the same level keeps the armed mode
     bool same = !level.empty() && s.level == level;
     Mode keep = same ? s.mode : Mode::Off;
 
@@ -578,7 +631,7 @@ inline void enterLevel(PlayLayer* layer, std::string const& level) {
 
     s.tps = clampTps(Mod::get()->getSavedValue<uint32_t>("tps", MIN_TPS));
     s.slot = Mod::get()->getSavedValue<std::string>("slot", "default");
-    s.speed = clampSpeed(Mod::get()->getSettingValue<float>("record-speed"));
+    s.speed = clampSpeed(Mod::get()->getSavedValue<float>("speed", 1.f));
     s.baseSpeed = s.speed;
 
     s.list.clear();
@@ -587,7 +640,7 @@ inline void enterLevel(PlayLayer* layer, std::string const& level) {
     s.listTps = s.tps;
     s.live = 0;
     s.recFresh = false;
-    s.mismatchWarned = false;
+    s.macroLevel.clear();
 
     resetCounters();
 
@@ -608,6 +661,7 @@ inline void enterLevel(PlayLayer* layer, std::string const& level) {
     else {
         s.sync = 2;
     }
+
     s.mode = keep;
 }
 
@@ -622,7 +676,6 @@ inline void stop(GJBaseGameLayer* gl) {
     s.done = false;
 }
 
-// death only: the mode survives so the restart resumes the same take/replay
 inline void onDeath(GJBaseGameLayer* gl) {
     auto& s = st();
     if (gl) releaseAll(gl);
@@ -646,7 +699,7 @@ inline void sample(double realDt) {
 } // namespace bot
 
 // ---------------------------------------------------------------------------
-// ui toolkit — everything is sized from one proportional factor `k`
+// ui toolkit
 // ---------------------------------------------------------------------------
 
 namespace ui {
@@ -657,7 +710,6 @@ inline void fitHeight(cocos2d::CCLabelBMFont* l, float px) {
     if (h > 0.f) l->setScale(px / h);
 }
 
-// scales down only; call fitHeight first so the base scale is restored
 inline void fitWidth(cocos2d::CCLabelBMFont* l, float px) {
     if (!l) return;
     float w = l->getContentSize().width * l->getScale();
@@ -665,7 +717,8 @@ inline void fitWidth(cocos2d::CCLabelBMFont* l, float px) {
 }
 
 inline CCLabelBMFont* label(CCNode* parent, std::string const& text, float px, cocos2d::CCPoint pos,
-                            char const* font = "bigFont.fnt", cocos2d::CCPoint anchor = { 0.5f, 0.5f }) {
+                            char const* font = "bigFont.fnt",
+                            cocos2d::CCPoint anchor = { 0.5f, 0.5f }) {
     auto l = CCLabelBMFont::create(text.c_str(), font);
     fitHeight(l, px);
     l->setAnchorPoint(anchor);
@@ -687,7 +740,8 @@ inline NineSlice* card(CCNode* parent, cocos2d::CCSize size, cocos2d::CCPoint ce
 }
 
 inline CCMenuItemSpriteExtra* button(CCMenu* menu, std::string const& text, float w, float h, float px,
-                                     cocos2d::ccColor3B col, std::function<void(CCMenuItemSpriteExtra*)> cb) {
+                                     cocos2d::ccColor3B col,
+                                     std::function<void(CCMenuItemSpriteExtra*)> cb) {
     auto bg = NineSlice::createWithSpriteFrameName("GJ_square01.png", { 10.f, 10.f, 10.f, 10.f });
     bg->setContentSize({ w, h });
     bg->setColor(col);
@@ -706,19 +760,21 @@ inline CCMenuItemSpriteExtra* button(CCMenu* menu, std::string const& text, floa
 
 inline void tint(CCMenuItemSpriteExtra* item, cocos2d::ccColor3B col) {
     if (!item) return;
-    if (auto spr = typeinfo_cast<CCSprite*>(item->getNormalImage())) spr->setColor(col);
+    if (auto spr = typeinfo_cast<CCSprite*>(item->getNormalImage())) {
+        spr->setColor(col);
+    }
 }
 
-inline constexpr cocos2d::ccColor3B C_DARK   = { 46, 48, 58 };
-inline constexpr cocos2d::ccColor3B C_MID    = { 62, 66, 80 };
-inline constexpr cocos2d::ccColor3B C_GREEN  = { 40, 150, 92 };
-inline constexpr cocos2d::ccColor3B C_RED    = { 168, 62, 62 };
-inline constexpr cocos2d::ccColor3B C_BLUE   = { 58, 96, 158 };
+inline constexpr cocos2d::ccColor3B C_DARK  = { 46, 48, 58 };
+inline constexpr cocos2d::ccColor3B C_MID   = { 62, 66, 80 };
+inline constexpr cocos2d::ccColor3B C_GREEN = { 40, 150, 92 };
+inline constexpr cocos2d::ccColor3B C_RED   = { 168, 62, 62 };
+inline constexpr cocos2d::ccColor3B C_BLUE  = { 58, 96, 158 };
 
 } // namespace ui
 
 // ---------------------------------------------------------------------------
-// in-game pause panel
+// forward declarations
 // ---------------------------------------------------------------------------
 
 void openMacroPopup();
@@ -733,12 +789,15 @@ void setTpsValue(uint32_t v) {
     Mod::get()->setSavedValue("tps", s.tps);
 }
 
-// resets the attempt so a macro that is indexed from the start stays aligned
 void restartAttempt() {
     if (auto pl = PlayLayer::get()) pl->resetLevel();
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// pause panel
+// ---------------------------------------------------------------------------
 
 class BotPanel : public cocos2d::CCNode {
 public:
@@ -756,8 +815,9 @@ public:
         if (!CCNode::init()) return false;
 
         m_k = std::clamp(std::min(win.width / 480.f, win.height / 320.f), 0.8f, 1.9f);
+
         float w = 252.f * m_k;
-        float h = 178.f * m_k;
+        float h = 196.f * m_k;
 
         this->setContentSize({ w, h });
         this->setAnchorPoint({ 0.f, 0.f });
@@ -767,11 +827,12 @@ public:
 
         float pad = 11.f * m_k;
         float y = h - 15.f * m_k;
+        float span = w - pad * 2.f - 4.f * m_k;
 
         // header -------------------------------------------------------------
         auto title = ui::label(this, "FermBot", 14.f * m_k, { pad, y }, "bigFont.fnt", { 0.f, 0.5f });
         float tx = pad + title->getContentSize().width * title->getScale() + 6.f * m_k;
-        auto ver = ui::label(this, "v1.2.0", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
+        auto ver = ui::label(this, "v1.3.0", 9.f * m_k, { tx, y }, "chatFont.fnt", { 0.f, 0.5f });
         ver->setOpacity(120);
 
         m_dot = ui::label(this, "idle", 10.f * m_k, { w - pad, y }, "chatFont.fnt", { 1.f, 0.5f });
@@ -788,9 +849,8 @@ public:
         float bx = pad;
 
         auto mkMode = [this, menu, bh, bw](std::string const& text, float x, bot::Mode mode) {
-            auto item = ui::button(menu, text, bw, bh, 10.f * m_k, ui::C_DARK, [mode](CCMenuItemSpriteExtra*) {
-                BotPanel::onMode(mode);
-            });
+            auto item = ui::button(menu, text, bw, bh, 10.f * m_k, ui::C_DARK,
+                [mode](CCMenuItemSpriteExtra*) { BotPanel::onMode(mode); });
             item->setPosition({ x + bw * 0.5f, 0.f });
             return item;
         };
@@ -800,32 +860,31 @@ public:
         m_play = mkMode("play", bx, bot::Mode::Play);
 
         // tps row ------------------------------------------------------------
-        y -= 24.f * m_k;
-        auto menu2 = CCMenu::create();
-        menu2->setPosition({ 0.f, y });
-        this->addChild(menu2);
+        y -= 23.f * m_k;
+        auto menuT = CCMenu::create();
+        menuT->setPosition({ 0.f, y });
+        this->addChild(menuT);
 
-        float span = w - pad * 2.f - 4.f * m_k;
-
-        auto minus = ui::button(menu2, "-", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
-            uint32_t t = bot::st().tps;
-            setTpsValue(t > 240 ? std::max<uint32_t>(240, t / 2) : 240);
-            refreshPanel();
-        });
+        auto minus = ui::button(menuT, "-", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID,
+            [](CCMenuItemSpriteExtra*) {
+                uint32_t t = bot::st().tps;
+                setTpsValue(t > 240 ? std::max<uint32_t>(240, t / 2) : 240);
+                refreshPanel();
+            });
         minus->setPosition({ pad + 9.5f * m_k, 0.f });
 
         m_tps = ui::label(this, "240", 15.f * m_k, { pad + 19.f * m_k + span * 0.32f, y });
 
-        auto plus = ui::button(menu2, "+", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
-            uint32_t t = bot::st().tps;
-            setTpsValue(std::min<uint32_t>(t * 2, 4000));
-            refreshPanel();
-        });
+        auto plus = ui::button(menuT, "+", 19.f * m_k, 18.f * m_k, 12.f * m_k, ui::C_MID,
+            [](CCMenuItemSpriteExtra*) {
+                uint32_t t = bot::st().tps;
+                setTpsValue(std::min<uint32_t>(t * 2, 4000));
+                refreshPanel();
+            });
         plus->setPosition({ pad + 19.f * m_k + span * 0.64f, 0.f });
 
-        auto set = ui::button(menu2, "set", 30.f * m_k, 18.f * m_k, 10.f * m_k, ui::C_BLUE, [](CCMenuItemSpriteExtra*) {
-            showTpsPrompt();
-        });
+        auto set = ui::button(menuT, "set", 30.f * m_k, 18.f * m_k, 10.f * m_k, ui::C_BLUE,
+            [](CCMenuItemSpriteExtra*) { showTpsPrompt(); });
         set->setPosition({ w - pad - 15.f * m_k, 0.f });
 
         // speed row ----------------------------------------------------------
@@ -834,25 +893,23 @@ public:
         menuS->setPosition({ 0.f, y });
         this->addChild(menuS);
 
-        auto slower = ui::button(menuS, "<", 19.f * m_k, 16.f * m_k, 11.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
-            bot::setSpeed(bot::st().speed * 0.5f);
-            refreshPanel();
-        });
-        slower->setPosition({ pad + 9.5f * m_k, 0.f });
+        float sw = (w - pad * 2.f - 3.f * m_k) / 4.f;
 
-        m_speed = ui::label(this, "1.00x", 11.f * m_k, { pad + 19.f * m_k + span * 0.32f, y }, "bigFont.fnt");
+        auto mkSpeed = [this, menuS, sw, pad](std::string const& text, float x, float mult) {
+            auto item = ui::button(menuS, text, sw, 16.f * m_k, 9.f * m_k, ui::C_MID,
+                [mult](CCMenuItemSpriteExtra*) {
+                    bot::setSpeedLive(mult);
+                    Mod::get()->setSavedValue("speed", bot::st().speed);
+                    refreshPanel();
+                });
+            item->setPosition({ x + sw * 0.5f, 0.f });
+            return item;
+        };
 
-        auto faster = ui::button(menuS, ">", 19.f * m_k, 16.f * m_k, 11.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
-            bot::setSpeed(bot::st().speed * 2.f);
-            refreshPanel();
-        });
-        faster->setPosition({ pad + 19.f * m_k + span * 0.64f, 0.f });
-
-        auto one = ui::button(menuS, "1x", 30.f * m_k, 16.f * m_k, 10.f * m_k, ui::C_BLUE, [](CCMenuItemSpriteExtra*) {
-            bot::setSpeed(1.f);
-            refreshPanel();
-        });
-        one->setPosition({ w - pad - 15.f * m_k, 0.f });
+        mkSpeed("0.25", pad, 0.25f);
+        mkSpeed("0.5",  pad + sw + 1.f * m_k, 0.5f);
+        mkSpeed("1x",   pad + (sw + 1.f * m_k) * 2.f, 1.f);
+        mkSpeed("2x",   pad + (sw + 1.f * m_k) * 3.f, 2.f);
 
         // status -------------------------------------------------------------
         y -= 14.f * m_k;
@@ -863,36 +920,35 @@ public:
         m_info = ui::label(this, "", 9.f * m_k, { pad, y }, "chatFont.fnt", { 0.f, 0.5f });
         m_info->setOpacity(120);
 
-        // bottom buttons -----------------------------------------------------
+        // bottom -------------------------------------------------------------
         auto menu3 = CCMenu::create();
         menu3->setPosition({ 0.f, 0.f });
         this->addChild(menu3);
 
         float fw = (w - pad * 2.f - 6.f * m_k) * 0.56f;
-        auto macros = ui::button(menu3, "macros", fw, 20.f * m_k, 11.f * m_k, ui::C_MID, [](CCMenuItemSpriteExtra*) {
-            openMacroPopup();
-        });
+        auto macros = ui::button(menu3, "macros", fw, 20.f * m_k, 11.f * m_k, ui::C_MID,
+            [](CCMenuItemSpriteExtra*) { openMacroPopup(); });
         macros->setPosition({ pad + fw * 0.5f, pad + 10.f * m_k });
 
         float rw = w - pad * 2.f - fw - 6.f * m_k;
-        auto reset = ui::button(menu3, "reset", rw, 20.f * m_k, 11.f * m_k, ui::C_DARK, [](CCMenuItemSpriteExtra*) {
-            if (auto pl = PlayLayer::get()) {
-                auto& s = bot::st();
-                auto gl = static_cast<GJBaseGameLayer*>(pl);
-                bot::releaseAll(gl);
-                s.list.clear();
-                s.speedEvents.clear();
-                s.cps.clear();
-                s.live = 0;
-                s.idx = 0;
-                s.speedIdx = 0;
-                s.recFresh = false;
-                s.mode = bot::Mode::Off;
-                s.baseSpeed = s.speed;
-                pl->resetLevel();
-            }
-            refreshPanel();
-        });
+        auto reset = ui::button(menu3, "reset", rw, 20.f * m_k, 11.f * m_k, ui::C_DARK,
+            [](CCMenuItemSpriteExtra*) {
+                if (auto pl = PlayLayer::get()) {
+                    auto& s = bot::st();
+                    bot::releaseAll(static_cast<GJBaseGameLayer*>(pl));
+                    s.list.clear();
+                    s.speedEvents.clear();
+                    s.cps.clear();
+                    s.live = 0;
+                    s.idx = 0;
+                    s.speedIdx = 0;
+                    s.recFresh = false;
+                    s.mode = bot::Mode::Off;
+                    s.baseSpeed = s.speed;
+                    pl->resetLevel();
+                }
+                refreshPanel();
+            });
         reset->setPosition({ pad + fw + 6.f * m_k + rw * 0.5f, pad + 10.f * m_k });
 
         refresh();
@@ -948,8 +1004,10 @@ public:
                 return;
             }
             if (!s.macroLevel.empty() && s.macroLevel != s.level) {
-                Notification::create("warning: macro was recorded on another level", NotificationIcon::Warning)->show();
+                Notification::create("warning: macro was recorded on another level",
+                                     NotificationIcon::Warning)->show();
             }
+
             s.mode = mode;
             s.idx = 0;
             s.speedIdx = 0;
@@ -967,8 +1025,7 @@ public:
         s.reload = true;
         s.accumulator = 0.0;
 
-        // a macro is indexed from the attempt start, so arming in the middle
-        // of a run would shift every input
+        // macro is indexed from the attempt start
         if (progressed > 2) restartAttempt();
         refreshPanel();
     }
@@ -987,24 +1044,24 @@ public:
         ui::fitHeight(m_tps, 15.f * m_k);
         ui::fitWidth(m_tps, 60.f * m_k);
 
-        char sp[24];
-        std::snprintf(sp, sizeof(sp), "%.2fx", (double)s.speed);
-        m_speed->setString(sp);
-        ui::fitHeight(m_speed, 11.f * m_k);
-        ui::fitWidth(m_speed, 60.f * m_k);
-
         float maxW = this->getContentSize().width - 22.f * m_k;
 
         m_slot->setString(("slot " + s.slot + "  |  " + std::to_string(s.list.size()) + " inputs").c_str());
         ui::fitHeight(m_slot, 9.f * m_k);
         ui::fitWidth(m_slot, maxW);
 
-        std::string info = "real " + std::to_string(s.measured) + " tps";
-        if (s.mode == bot::Mode::Play) info += "  |  " + std::to_string(s.idx) + "/" + std::to_string(s.list.size());
+        char buf;
+        std::snprintf(buf, sizeof(buf), "real %u tps  |  %.2fx", s.measured, (double)s.speed);
+        std::string info = buf;
+
+        if (s.mode == bot::Mode::Play) {
+            info += "  |  " + std::to_string(s.idx) + "/" + std::to_string(s.list.size());
+        }
         if (s.mode == bot::Mode::Play && s.done) info += "  |  done";
         if (s.overloaded) info += "  |  lag";
-        if (s.dead) info += "  |  restarting";
+        if (s.dead) info += "  |  dead";
         if (bot::Writer::get().busy()) info += "  |  saving";
+
         m_info->setString(info.c_str());
         ui::fitHeight(m_info, 9.f * m_k);
         ui::fitWidth(m_info, maxW);
@@ -1018,7 +1075,6 @@ public:
 private:
     float m_k = 1.f;
     cocos2d::CCLabelBMFont* m_tps = nullptr;
-    cocos2d::CCLabelBMFont* m_speed = nullptr;
     cocos2d::CCLabelBMFont* m_slot = nullptr;
     cocos2d::CCLabelBMFont* m_info = nullptr;
     cocos2d::CCLabelBMFont* m_dot = nullptr;
@@ -1058,14 +1114,16 @@ public:
         menu->setPosition({ w * 0.5f, h * 0.26f });
         m_mainLayer->addChild(menu);
 
-        ui::button(menu, "apply", 74.f, 24.f, 12.f, ui::C_BLUE, [this, input](CCMenuItemSpriteExtra*) {
-            long v = std::atol(input->getString().c_str());
-            if (v < (long)bot::MIN_TPS) v = bot::MIN_TPS;
-            if (v > (long)bot::MAX_TPS) v = bot::MAX_TPS;
-            setTpsValue((uint32_t)v);
-            refreshPanel();
-            this->onClose(nullptr);
-        });
+        ui::button(menu, "apply", 74.f, 24.f, 12.f, ui::C_BLUE,
+            [this, input](CCMenuItemSpriteExtra*) {
+                long v = std::atol(input->getString().c_str());
+                if (v < (long)bot::MIN_TPS) v = bot::MIN_TPS;
+                if (v > (long)bot::MAX_TPS) v = bot::MAX_TPS;
+                setTpsValue((uint32_t)v);
+                refreshPanel();
+                this->onClose(nullptr);
+            });
+
         return true;
     }
 };
@@ -1077,7 +1135,9 @@ void showTpsPrompt() {
 void refreshPanel() {
     auto scene = CCDirector::get()->getRunningScene();
     if (!scene) return;
-    if (auto panel = typeinfo_cast<BotPanel*>(scene->getChildByIDRecursive("fermbot-panel"))) panel->refresh();
+    if (auto panel = typeinfo_cast<BotPanel*>(scene->getChildByIDRecursive("fermbot-panel"))) {
+        panel->refresh();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,7 +1149,8 @@ public:
     static MacroPopup* create() {
         auto win = CCDirector::get()->getWinSize();
         auto p = new MacroPopup();
-        if (p && p->init(std::min(342.f, win.width - 16.f), std::min(236.f, win.height - 16.f))) {
+        if (p && p->init(std::min(342.f, win.width - 16.f),
+                         std::min(236.f, win.height - 16.f))) {
             p->autorelease();
             p->show();
             return p;
@@ -1110,10 +1171,11 @@ public:
         m_list->setContentSize({ w, h });
         m_mainLayer->addChild(m_list);
 
-        m_page = ui::label(m_mainLayer, "", 9.f * m_k, { w - 14.f * m_k, h - 26.f * m_k }, "chatFont.fnt", { 1.f, 0.5f });
+        m_page = ui::label(m_mainLayer, "", 9.f * m_k,
+                           { w - 14.f * m_k, h - 26.f * m_k },
+                           "chatFont.fnt", { 1.f, 0.5f });
         m_page->setOpacity(130);
 
-        // footer
         float py = 15.f * m_k;
         m_input = TextInput::create(w * 0.44f, "slot name", "chatFont.fnt");
         m_input->setString(bot::st().slot.c_str());
@@ -1128,33 +1190,34 @@ public:
         float bh = 20.f * m_k;
         float px = 10.f * m_k;
 
-        auto save = ui::button(menu, "save", 62.f * m_k, bh, px, ui::C_GREEN, [this](CCMenuItemSpriteExtra*) {
-            auto& s = bot::st();
-            std::string name = m_input->getString();
-            if (name.empty()) name = "default";
-            s.slot = name;
-            Mod::get()->setSavedValue<std::string>("slot", s.slot);
-            bot::saveCurrent();
-            Notification::create("saved " + std::to_string(s.list.size()) + " inputs to " + name, NotificationIcon::Success)->show();
-            this->rebuild();
-            refreshPanel();
-        });
+        auto save = ui::button(menu, "save", 62.f * m_k, bh, px, ui::C_GREEN,
+            [this](CCMenuItemSpriteExtra*) {
+                auto& s = bot::st();
+                std::string name = m_input->getString();
+                if (name.empty()) name = "default";
+                s.slot = name;
+                Mod::get()->setSavedValue<std::string>("slot", s.slot);
+                bot::saveCurrent();
+                Notification::create(
+                    "saved " + std::to_string(s.list.size()) + " inputs to " + name,
+                    NotificationIcon::Success)->show();
+                this->rebuild();
+                refreshPanel();
+            });
         save->setPosition({ w * 0.60f, py });
 
-        auto prev = ui::button(menu, "<", 22.f * m_k, bh, px, ui::C_MID, [this](CCMenuItemSpriteExtra*) {
-            if (m_cur > 0) { --m_cur; this->rebuild(); }
-        });
+        auto prev = ui::button(menu, "<", 22.f * m_k, bh, px, ui::C_MID,
+            [this](CCMenuItemSpriteExtra*) {
+                if (m_cur > 0) { --m_cur; this->rebuild(); }
+            });
         prev->setPosition({ w * 0.74f, py });
 
-        auto next = ui::button(menu, ">", 22.f * m_k, bh, px, ui::C_MID, [this](CCMenuItemSpriteExtra*) {
-            ++m_cur;
-            this->rebuild();
-        });
+        auto next = ui::button(menu, ">", 22.f * m_k, bh, px, ui::C_MID,
+            [this](CCMenuItemSpriteExtra*) { ++m_cur; this->rebuild(); });
         next->setPosition({ w * 0.855f, py });
 
-        auto close = ui::button(menu, "x", 22.f * m_k, bh, px, ui::C_RED, [this](CCMenuItemSpriteExtra*) {
-            this->onClose(nullptr);
-        });
+        auto close = ui::button(menu, "x", 22.f * m_k, bh, px, ui::C_RED,
+            [this](CCMenuItemSpriteExtra*) { this->onClose(nullptr); });
         close->setPosition({ w - 24.f * m_k, py });
 
         this->rebuild();
@@ -1181,7 +1244,8 @@ public:
         m_list->addChild(menu);
 
         if (slots.empty()) {
-            auto l = ui::label(m_list, "no macros yet - record one first", 10.f * k, { m_w * 0.5f, (top + bottom) * 0.5f }, "chatFont.fnt");
+            auto l = ui::label(m_list, "no macros yet - record one first", 10.f * k,
+                               { m_w * 0.5f, (top + bottom) * 0.5f }, "chatFont.fnt");
             l->setOpacity(140);
             return;
         }
@@ -1196,7 +1260,8 @@ public:
 
             auto bg = NineSlice::createWithSpriteFrameName("GJ_square01.png", { 10.f, 10.f, 10.f, 10.f });
             bg->setContentSize({ m_w - 22.f * k, rowH - 2.f * k });
-            bg->setColor(i % 2 ? cocos2d::ccColor3B{ 30, 32, 40 } : cocos2d::ccColor3B{ 40, 43, 54 });
+            bg->setColor(i % 2 ? cocos2d::ccColor3B{ 30, 32, 40 }
+                               : cocos2d::ccColor3B{ 40, 43, 54 });
             bg->setOpacity(255);
 
             auto nameLabel = CCLabelBMFont::create(name.c_str(), "chatFont.fnt");
@@ -1209,21 +1274,22 @@ public:
             auto cnt = CCLabelBMFont::create((std::to_string(count) + " in").c_str(), "chatFont.fnt");
             ui::fitHeight(cnt, 9.f * k);
             cnt->setAnchorPoint({ 1.f, 0.5f });
-            cnt->setPosition({ bg->getContentSize().width - 34.f * k, bg->getContentSize().height * 0.5f });
+            cnt->setPosition({ bg->getContentSize().width - 34.f * k,
+                               bg->getContentSize().height * 0.5f });
             cnt->setOpacity(140);
             bg->addChild(cnt);
 
-            auto item = CCMenuItemExt::createSpriteExtra(bg, [this, name](CCMenuItemSpriteExtra*) {
-                this->load(name);
-            });
+            auto item = CCMenuItemExt::createSpriteExtra(bg,
+                [this, name](CCMenuItemSpriteExtra*) { this->load(name); });
             item->setPosition({ m_w * 0.5f, y });
             menu->addChild(item);
 
-            auto del = ui::button(menu, "x", 16.f * k, 16.f * k, 9.f * k, ui::C_RED, [this, name](CCMenuItemSpriteExtra*) {
-                std::error_code ec;
-                fs::remove(bot::macroPath(name), ec);
-                this->rebuild();
-            });
+            auto del = ui::button(menu, "x", 16.f * k, 16.f * k, 9.f * k, ui::C_RED,
+                [this, name](CCMenuItemSpriteExtra*) {
+                    std::error_code ec;
+                    fs::remove(bot::macroPath(name), ec);
+                    this->rebuild();
+                });
             del->setPosition({ m_w - 22.f * k, y });
         }
     }
@@ -1234,32 +1300,43 @@ public:
             Notification::create("could not read " + name, NotificationIcon::Error)->show();
             return;
         }
+
         auto& s = bot::st();
         bot::loadIntoState(m);
+
         s.slot = name;
         s.idx = 0;
         s.speedIdx = 0;
         s.tick = 0;
         s.step = 0;
         s.done = false;
+        s.dead = false;
         s.sync = 1;
         s.reload = true;
         s.tps = bot::clampTps(m.tps);
         s.speed = s.baseSpeed;
+        s.accumulator = 0.0;
+
         Mod::get()->setSavedValue("tps", s.tps);
         Mod::get()->setSavedValue<std::string>("slot", s.slot);
 
         if (!m.level.empty() && m.level != s.level) {
-            Notification::create("loaded " + name + " (recorded on another level)", NotificationIcon::Warning)->show();
-        } else {
-            Notification::create("loaded " + name + " (" + std::to_string(m.inputs.size()) + ")", NotificationIcon::Success)->show();
+            Notification::create("loaded " + name + " (recorded on another level)",
+                                 NotificationIcon::Warning)->show();
         }
+        else {
+            Notification::create("loaded " + name + " (" + std::to_string(m.inputs.size()) + ")",
+                                 NotificationIcon::Success)->show();
+        }
+
         this->rebuild();
         refreshPanel();
     }
 
 private:
-    float m_w = 0.f, m_h = 0.f, m_k = 1.f;
+    float m_w = 0.f;
+    float m_h = 0.f;
+    float m_k = 1.f;
     int m_cur = 0;
     cocos2d::CCNode* m_list = nullptr;
     TextInput* m_input = nullptr;
@@ -1271,7 +1348,7 @@ void openMacroPopup() {
 }
 
 // ---------------------------------------------------------------------------
-// hooks
+// PlayLayer — the ONLY fixed-step driver
 // ---------------------------------------------------------------------------
 
 class $modify(BotPlayLayer, PlayLayer) {
@@ -1289,13 +1366,14 @@ class $modify(BotPlayLayer, PlayLayer) {
             if (level->m_levelID > 0) id = std::to_string(level->m_levelID);
             else if (!level->m_levelName.empty()) id = std::string(level->m_levelName);
         }
+
         bot::enterLevel(this, id);
         return true;
     }
 
     ~BotPlayLayer() {
         auto& s = bot::st();
-        if (s.layer == static_cast<PlayLayer*>(this)) {
+        if (s.layer == this) {
             if (s.mode == bot::Mode::Record && !s.list.empty()) bot::saveCurrent();
             s.layer = nullptr;
             s.on = false;
@@ -1304,6 +1382,67 @@ class $modify(BotPlayLayer, PlayLayer) {
             s.inFixedUpdate = false;
             s.injecting = false;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // fixed-step driver: scales the time reaching the whole PlayLayer subtree
+    // (player, particles, actions, animations, camera) and never touches the
+    // pause menu, which lives outside PlayLayer.
+    // -----------------------------------------------------------------------
+    void update(float dt) {
+        auto& s = bot::st();
+
+        bool ours = s.on && s.mode != bot::Mode::Off && s.layer == this;
+
+        // a step we are already driving: pass straight through
+        if (!ours || s.inFixedUpdate) {
+            PlayLayer::update(dt);
+            return;
+        }
+
+        // pause / death / reset: normal game time, no macro advance
+        if (m_isPaused || s.dead || s.resetting) {
+            PlayLayer::update(dt);
+            return;
+        }
+
+        if (!(dt > 0.f) || !std::isfinite(dt)) {
+            PlayLayer::update(dt);
+            return;
+        }
+
+        s.tps = bot::clampTps(s.tps);
+        s.speed = bot::clampSpeed(s.speed);
+
+        const double step = 1.0 / (double)s.tps;
+
+        // speed scales the *time*, never the step size
+        s.accumulator += (double)dt * (double)s.speed;
+
+        if (s.accumulator > bot::MAX_BACKLOG_SECONDS) {
+            s.accumulator = bot::MAX_BACKLOG_SECONDS;
+        }
+
+        uint32_t n = 0;
+
+        while (s.accumulator >= step && n < bot::MAX_STEPS_PER_FRAME) {
+            if (!s.on || s.layer != this || s.dead || s.resetting) {
+                s.accumulator = 0.0;
+                break;
+            }
+
+            s.inFixedUpdate = true;
+            PlayLayer::update((float)step);
+            s.inFixedUpdate = false;
+
+            s.accumulator -= step;
+            ++n;
+        }
+
+        // backlog is kept, never dropped
+        s.overloaded = s.accumulator >= step;
+
+        bot::sample((double)dt);
     }
 
     void resetLevel() {
@@ -1324,7 +1463,6 @@ class $modify(BotPlayLayer, PlayLayer) {
         s.held = 0;
         s.reload = true;
         s.resumedFromCp = false;
-        s.inFixedUpdate = false;
 
         // a fresh run from tick 0: checkpoints of the previous run are stale
         s.cps.clear();
@@ -1334,12 +1472,10 @@ class $modify(BotPlayLayer, PlayLayer) {
         s.resetting = false;
 
         if (s.mode == bot::Mode::Record) {
-            // stays armed: the next input starts a new take and drops the old tail
             s.recFresh = true;
             s.live = 0;
             s.idx = s.list.size();
             s.speedIdx = s.speedEvents.size();
-            s.speed = s.speed;
             s.sync = 2;
         }
         else if (s.mode == bot::Mode::Play) {
@@ -1360,14 +1496,13 @@ class $modify(BotPlayLayer, PlayLayer) {
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         auto& s = bot::st();
+
         bool armed = (s.mode == bot::Mode::Record || s.mode == bot::Mode::Play);
-        bool ignore = s.resetting || s.dead;
+        bool ignore = s.resetting || s.dead || s.layer != this;
 
         PlayLayer::destroyPlayer(player, object);
 
-        if (armed && !ignore && s.on && s.layer == static_cast<PlayLayer*>(this)) {
-            bot::onDeath(this);
-        }
+        if (armed && !ignore) bot::onDeath(this);
     }
 
     void storeCheckpoint(CheckpointObject* cp) {
@@ -1377,6 +1512,7 @@ class $modify(BotPlayLayer, PlayLayer) {
 
     void loadFromCheckpoint(CheckpointObject* cp) {
         auto& s = bot::st();
+
         if (cp && s.on && s.mode != bot::Mode::Off) {
             auto it = s.cps.find((intptr_t)cp);
             bot::Tick at = it != s.cps.end() ? it->second : 0;
@@ -1387,12 +1523,12 @@ class $modify(BotPlayLayer, PlayLayer) {
             s.recFresh = false;
 
             if (s.mode == bot::Mode::Record) {
-                bot::truncateFrom(at);   // the failed part after the checkpoint is discarded
+                bot::truncateFrom(at);
                 s.idx = s.list.size();
                 s.speedIdx = s.speedEvents.size();
             }
             else {
-                s.idx = bot::lowerBound(at);   // resume the macro exactly at the checkpoint
+                s.idx = bot::lowerBound(at);
                 s.speed = bot::speedAt(at);
                 s.speedIdx = bot::speedUpperBound(at);
             }
@@ -1404,123 +1540,59 @@ class $modify(BotPlayLayer, PlayLayer) {
             s.reload = true;
             s.sync = (s.mode == bot::Mode::Play) ? 1 : 2;
         }
+
         PlayLayer::loadFromCheckpoint(cp);
     }
 };
 
+// ---------------------------------------------------------------------------
+// GJBaseGameLayer — macro ticks + input capture only. No fixed stepping here.
+// ---------------------------------------------------------------------------
+
 class $modify(BotBaseLayer, GJBaseGameLayer) {
-    void update(float dt) {
-        auto& s = bot::st();
-
-        bool ours = s.on && s.mode != bot::Mode::Off && bot::isCurrent(this);
-        if (!ours) {
-            GJBaseGameLayer::update(dt);
-            return;
-        }
-
-        auto pl = s.layer;
-        if (!pl || pl->m_isPaused) {
-            GJBaseGameLayer::update(dt);
-            return;
-        }
-
-        // death animation / reset in progress: let the game run on its own,
-        // the bot neither advances time nor injects anything
-        if (s.dead || s.resetting) {
-            GJBaseGameLayer::update(dt);
-            return;
-        }
-
-        if (!(dt > 0.f) || !std::isfinite(dt)) {
-            GJBaseGameLayer::update(dt);
-            return;
-        }
-
-        s.tps = bot::clampTps(s.tps);
-        s.speed = bot::clampSpeed(s.speed);
-
-        double spt = 1.0 / (double)s.tps;
-
-        s.accumulator += (double)dt * (double)s.speed;
-        // sanity bound only (prevents unbounded growth after a very long stall)
-        double maxBacklog = bot::MAX_BACKLOG_SECONDS;
-        if (s.accumulator > maxBacklog) s.accumulator = maxBacklog;
-
-        uint32_t n = 0;
-        while (s.accumulator >= spt && n < bot::MAX_STEPS_PER_FRAME) {
-            // playback speed changes are tick-indexed: apply before the step
-            if (s.mode == bot::Mode::Play) {
-                while (s.speedIdx < s.speedEvents.size() &&
-                       s.speedEvents[s.speedIdx].step <= s.tick) {
-                    s.speed = bot::clampSpeed(s.speedEvents[s.speedIdx].speed);
-                    ++s.speedIdx;
-                }
-            }
-
-            s.commandsInUpdate = 0;
-            s.inFixedUpdate = true;
-            GJBaseGameLayer::update((float)spt);
-            s.inFixedUpdate = false;
-
-            s.accumulator -= spt;
-            ++n;
-
-            // the player died or the level was reset inside this step
-            if (s.dead || s.resetting || !s.on || s.layer == nullptr) {
-                s.accumulator = 0.0;
-                break;
-            }
-        }
-
-        // backlog is kept (never dropped) - the game just runs slower than
-        // real time until it catches up
-        s.overloaded = s.accumulator >= spt;
-
-        bot::sample((double)dt);
-    }
-
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        // original first: an injected press is then consumed on the next tick,
+        // exactly like a real key press captured during recording
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+
         auto& s = bot::st();
 
-        bool live = s.on && s.mode != bot::Mode::Off && !s.dead && !s.resetting &&
-                    s.inFixedUpdate && bot::isCurrent(this);
+        bool active = s.on && s.mode != bot::Mode::Off && !s.dead && !s.resetting &&
+                      s.inFixedUpdate && bot::isCurrent(this);
 
-        if (live) {
-            ++s.commandsInUpdate;
-            s.step = s.tick;
+        // a half tick is not a macro tick
+        if (!active || isHalfTick) return;
 
-            if (s.reload) {
-                bot::releaseAll(this);
-                s.reload = false;
+        s.step = s.tick;
+
+        if (s.reload) {
+            bot::releaseAll(this);
+            s.reload = false;
+        }
+
+        if (s.sync == 1) {
+            bot::applyMask(this, bot::maskAt(s.idx));
+            s.sync = 0;
+        }
+        else if (s.sync == 2) {
+            bot::applyMask(this, s.finger);
+            s.sync = 0;
+        }
+
+        if (s.mode == bot::Mode::Play) {
+            while (s.idx < s.list.size() && s.list[s.idx].step <= s.step) {
+                bot::applyMask(this, s.list[s.idx].mask);
+                ++s.idx;
             }
 
-            if (s.sync == 1) {
-                bot::applyMask(this, bot::maskAt(s.idx));
-                s.sync = 0;
-            }
-            else if (s.sync == 2) {
+            if (s.idx >= s.list.size() && !s.done) {
+                s.done = true;
                 bot::applyMask(this, s.finger);
                 s.sync = 0;
             }
-
-            if (s.mode == bot::Mode::Play) {
-                while (s.idx < s.list.size() && s.list[s.idx].step <= s.step) {
-                    bot::applyMask(this, s.list[s.idx].mask);
-                    ++s.idx;
-                }
-                if (s.idx >= s.list.size() && !s.done) {
-                    // macro finished: hand control back to the player, but stay
-                    // armed so a restart replays it from the top
-                    s.done = true;
-                    bot::applyMask(this, s.finger);
-                    s.sync = 0;
-                }
-            }
-
-            ++s.tick;
         }
 
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        ++s.tick;
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -1546,6 +1618,10 @@ class $modify(BotBaseLayer, GJBaseGameLayer) {
     }
 };
 
+// ---------------------------------------------------------------------------
+// pause layer
+// ---------------------------------------------------------------------------
+
 class $modify(BotPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
@@ -1554,6 +1630,7 @@ class $modify(BotPauseLayer, PauseLayer) {
         auto win = CCDirector::get()->getWinSize();
         auto panel = BotPanel::create(win);
         if (!panel) return;
+
         panel->setID("fermbot-panel");
         this->addChild(panel, 50);
         panel->schedule(schedule_selector(BotPanel::tick), 0.1f);
